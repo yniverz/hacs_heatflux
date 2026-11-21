@@ -198,6 +198,11 @@ async def test_cold_coil_delivers_no_heat(hass: HomeAssistant, open_meteo) -> No
     state = hass.states.get("sensor.living_room_ac_heat_output")
     assert float(state.state) > 1000
     assert state.attributes["coil_ready"] is True
+    assert state.attributes["coil_difference"] == pytest.approx(23.0)
+    # No coil factor learned yet: compressor power × COP.
+    assert float(state.state) == pytest.approx(
+        state.attributes["from_compressor"], abs=1
+    )
 
 
 async def test_model_learned_through_states(
@@ -254,6 +259,8 @@ async def test_model_learned_through_states(
     assert estimated.attributes["air_temperature"] == pytest.approx(room.air, abs=0.3)
     gain = float(hass.states.get("sensor.living_room_net_heat_gain").state)
     assert gain == pytest.approx(room.gain(room.t), abs=200)
+    rate = hass.states.get("sensor.living_room_temperature_rate").state
+    assert rate not in ("unknown", "unavailable")
 
     # Stored right away, and the model survives a reload.
     freezer.tick(timedelta(seconds=5))

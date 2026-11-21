@@ -89,6 +89,17 @@ Most ACs report the **electrical** power, which has no sign. So:
   5 K warmer than the room (cooling: colder). After the compressor starts,
   the indoor fan waits for a warm coil, and during and after a defrost the
   coil is cold: the compressor draws power, but no heat reaches the room.
+- **With an indoor coil sensor, the heat comes from the coil**: heat output
+  = (coil − room) × a factor in W/K. The heat a coil gives off is
+  proportional to how much warmer than the room it is; the compressor power
+  isn't: inverter compressors are much less efficient at high speed, so
+  power × COP overestimates the heat in long high-power runs (in a real room
+  by ~50 %, which made the estimates drift). The factor is learned from the
+  history so that the energy matches compressor power × COP on average:
+  the coil tells *when* the heat arrives, compressor and COP *how much*.
+  Heating and cooling have their own factor; until there is an hour of data
+  for one, power × COP is used. The *AC heat output* sensor shows the result,
+  with the compressor-based value as an attribute.
 
 ### The COP model
 
@@ -238,6 +249,10 @@ For a room named *Living room*:
   water instead of cooling air, which the model sees as a bit less cooling.
 - **Changing the COP settings** changes the heat output and so the fitted
   heat capacities; press *Rebuild history from recorder* afterwards.
+- **Controlling the AC on the estimated room temperature** (e.g. with a
+  thermostat profile) is possible, but a wrong estimate then feeds back into
+  the AC. Watch the *forecast error* and the net heat gain for a while
+  first.
 - **Entities excluded from the recorder** can't be imported; the model then
   learns from live data only.
 - **Portable single-hose ACs** pull outside air into the room while running.

@@ -83,12 +83,17 @@ def _thermal_attrs(engine: HeatFluxEngine) -> dict[str, Any]:
     reading = engine.reading
     if reading is None:
         return {}
+    factors = engine.coil_factors
     return {
         "mode": reading.direction.mode,
         "defrost": reading.direction.defrost,
         "coil_ready": reading.delivering,
         "input_power": reading.raw_power,
         "cop": _round(reading.cop.value, 2) if reading.cop else None,
+        "from_compressor": _round(reading.thermal_power, 0),
+        "coil_difference": _round(reading.coil_delta, 1),
+        "coil_factor_heating": _round(factors.heat, 1) if factors else None,
+        "coil_factor_cooling": _round(factors.cool, 1) if factors else None,
     }
 
 
@@ -226,7 +231,7 @@ SENSORS: tuple[HeatFluxSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfPower.WATT,
         suggested_display_precision=0,
-        value_fn=lambda e: _round(e.reading.thermal_power) if e.reading else None,
+        value_fn=lambda e: _round(e.heat_output(e.reading)),
         attrs_fn=_thermal_attrs,
     ),
     HeatFluxSensorDescription(

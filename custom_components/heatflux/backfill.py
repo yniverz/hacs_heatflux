@@ -72,7 +72,13 @@ def replay(
     while t <= end:
         get = timeline.getter(t)
         reading = engine.evaluate(get, outdoor_at(t, get))
-        history.add(t, reading.temperature, reading.thermal_power, reading.fittable)
+        history.add(
+            t,
+            reading.temperature,
+            reading.thermal_power,
+            reading.fittable,
+            reading.coil_delta,
+        )
         t += SAMPLE_INTERVAL_SECONDS
     return history
 

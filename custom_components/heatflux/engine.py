@@ -77,7 +77,7 @@ from .const import (
     SAMPLE_INTERVAL_SECONDS,
     STORAGE_VERSION,
 )
-from .history import MinuteHistory
+from .history import CoilFactors, MinuteHistory
 from .model import (
     AIR,
     FitResult,
@@ -216,6 +216,9 @@ class Reading:
     cop: CopResult | None
     paused: bool
     delivering: bool = True
+    # Coil minus room while the AC delivers heat (0 while it doesn't), None
+    # without a coil reading.
+    coil_delta: float | None = None
 
     @property
     def fittable(self) -> bool:
@@ -274,6 +277,7 @@ class HeatFluxEngine:
         self.last_import_outcome: str | None = None
         self._stored_errors: list[float] | None = None
         self._save_requested: float | None = None
+        self.coil_factors: CoilFactors | None = None
         self.filter: RoomFilter | None = None
         self._filter_time: float | None = None
         self._last_power = 0.0
@@ -301,6 +305,10 @@ class HeatFluxEngine:
                 self.params = RoomParams.from_dict(params)
             except (KeyError, TypeError, ValueError):
                 self.params = None
+        if factors := stored.get("coil_factors"):
+            self.coil_factors = CoilFactors(
+                heat=factors.get("heat"), cool=factors.get("cool")
+            )
         fit_info = stored.get("fit") or {}
         self.last_fit_time = fit_info.get("time")
         self.last_fit_outcome = fit_info.get("outcome")
@@ -308,7 +316,7 @@ class HeatFluxEngine:
         if self.params is not None:
             # Run the filter over the stored history: it starts settled.
             state = await self.hass.async_add_executor_job(
-                warm_state, self.params, self.history.series(1)
+                warm_state, self.params, self.history.series(1, self.coil_factors)
             )
             self._apply(self.params, state)
         # Estimates of the old step calibration (before 0.4) are not used.
@@ -348,7 +356,14 @@ class HeatFluxEngine:
 
     async def _async_startup(self) -> None:
         """Fill a short history from the recorder, then fit if due."""
-        if self.history.hours < self.history.max_minutes / 60 * 0.9:
+        if (
+            self.config.get(CONF_COIL)
+            and len(self.history)
+            and not any(c is not None for c in self.history.coil)
+        ):
+            # Stored before the coil-based heat (0.6): rebuild with coil data.
+            await self.async_import_history(rebuild=True)
+        elif self.history.hours < self.history.max_minutes / 60 * 0.9:
             await self.async_import_history()
         await self.async_maybe_fit()
 
@@ -546,7 +561,12 @@ class HeatFluxEngine:
                     cop = self._cop(mode, room, coil, outdoor)
                     magnitude *= cop.value
                 thermal = magnitude if mode == MODE_HEAT else -magnitude
-        return Reading(room, raw, direction, thermal, cop, paused, delivering)
+        coil_delta: float | None = None
+        if coil is not None and room is not None and thermal is not None:
+            coil_delta = 0.0 if thermal == 0 else coil - room
+        return Reading(
+            room, raw, direction, thermal, cop, paused, delivering, coil_delta
+        )
 
     def _cop(
         self,
@@ -578,17 +598,24 @@ class HeatFluxEngine:
             self._sample(now, reading)
         self._notify()
 
+    def heat_output(self, reading: Reading | None) -> float | None:
+        """AC heat reaching the room: from the coil once its factor is known."""
+        if reading is None or reading.thermal_power is None:
+            return None
+        if self.coil_factors is None:
+            return reading.thermal_power
+        return self.coil_factors.power(reading.coil_delta, reading.thermal_power)
+
     def _sample(self, now: float, reading: Reading) -> None:
         power = reading.thermal_power
+        item = (now, reading.temperature, power, reading.fittable, reading.coil_delta)
         if self.importing:
             # Appended to the imported history once it's ready.
-            self._import_buffer.append(
-                (now, reading.temperature, power, reading.fittable)
-            )
+            self._import_buffer.append(item)
         else:
-            self.history.add(now, reading.temperature, power, reading.fittable)
-        if power is not None:
-            self._last_power = power
+            self.history.add(*item)
+        if (heat := self.heat_output(reading)) is not None:
+            self._last_power = heat
         if reading.temperature is not None and power is not None:
             self._live.append(Sample(now, power, reading.temperature))
         while self._live and self._live[0].t < now - self._live_seconds:
@@ -701,8 +728,9 @@ class HeatFluxEngine:
         now = dt_util.utcnow().timestamp()
         if not (self._fit_due(now) or (force and not self.fitting)):
             return
-        series = self.history.series(FIT_STEP_MINUTES)
-        fine = self.history.series(1)
+        factors = self.history.coil_factors()
+        series = self.history.series(FIT_STEP_MINUTES, factors)
+        fine = self.history.series(1, factors)
         current = self.params
         self.fitting = True
         self._notify()
@@ -715,6 +743,8 @@ class HeatFluxEngine:
             self.fitting = False
         self.last_fit_seconds = time.monotonic() - started
         self.last_fit_time = now
+        if result is not None:
+            self.coil_factors = factors if (factors.heat or factors.cool) else None
         if result is None:
             self.last_fit_outcome = "not_enough_data"
         elif current_cost is not None and result.cost > current_cost * FIT_ACCEPT_RATIO:
@@ -773,7 +803,7 @@ class HeatFluxEngine:
         self.last_import_time = dt_util.utcnow().timestamp()
         if replaced and self.params is not None:
             state = await self.hass.async_add_executor_job(
-                warm_state, self.params, self.history.series(1)
+                warm_state, self.params, self.history.series(1, self.coil_factors)
             )
             self._apply(self.params, state)
         self._save(immediately=True)
@@ -798,8 +828,12 @@ class HeatFluxEngine:
 
     def _data(self) -> dict[str, Any]:
         errors = self.forecast_errors
+        factors = self.coil_factors
         return {
             "params": self.params.as_dict() if self.params else None,
+            "coil_factors": (
+                {"heat": factors.heat, "cool": factors.cool} if factors else None
+            ),
             "fit": {
                 "time": self.last_fit_time,
                 "outcome": self.last_fit_outcome,
@@ -827,6 +861,7 @@ class HeatFluxEngine:
     async def async_reset(self) -> None:
         """Forget the model and the history and start learning again."""
         self.params = None
+        self.coil_factors = None
         self.filter = None
         self.last_fit = None
         self.last_fit_time = None
