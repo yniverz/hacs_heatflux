@@ -9,23 +9,29 @@ import random
 
 @dataclass
 class SimRoom:
-    """Two-node room (air, mass) with a delayed AC heat and a varying gain.
+    """Air, surfaces and walls with a delayed AC heat and a varying loss.
 
-    Integrated with small Euler steps, independently of the model's exact
-    discretization. The AC heats with `ac_power` W when the air drops below
-    `low` and stops above `high`.
+    The loss acts on the air (like the model). Integrated with small Euler
+    steps, independently of the model's exact discretization. The AC heats
+    with `ac_power` W when the air drops below `low` and stops above `high`;
+    with `setback`, the band drops by that much from 22:00 to 06:00, so
+    every morning starts with a long run (that's what shows the walls).
     """
 
-    air_capacity: float = 150.0
-    mass_capacity: float = 1500.0
-    coupling: float = 850.0
-    heat_delay_min: float = 4.0
-    ac_power: float = 2800.0
+    air_capacity: float = 100.0
+    mass_capacity: float = 1300.0
+    wall_capacity: float = 4000.0
+    coupling: float = 900.0
+    wall_coupling: float = 650.0
+    heat_delay_min: float = 6.0
+    ac_power: float = 2400.0
     low: float = 20.0
     high: float = 22.5
     seed: int = 1
+    setback: float = 0.0
     air: float = 20.5
-    mass: float = 20.0
+    mass: float = 20.5
+    wall: float = 20.5
     delivered: float = 0.0
     on: bool = False
     t: float = 0.0  # s
@@ -37,7 +43,7 @@ class SimRoom:
 
     def gain(self, t: float) -> float:
         """Net heat flow into the room (W): a loss that varies over the day."""
-        return -500.0 + 150.0 * math.sin(2 * math.pi * t / 86400)
+        return -600.0 + 150.0 * math.sin(2 * math.pi * t / 86400)
 
     @property
     def power(self) -> float:
@@ -53,15 +59,21 @@ class SimRoom:
         steps = max(1, round(seconds / substep))
         h = seconds / steps / 3600
         for _ in range(steps):
-            if self.air < self.low:
+            hour = (self.t / 3600) % 24
+            drop = self.setback if hour >= 22 or hour < 6 else 0.0
+            if self.air < self.low - drop:
                 self.on = True
-            elif self.air > self.high:
+            elif self.air > self.high - drop:
                 self.on = False
-            exchange = self.coupling * (self.mass - self.air)
-            air = self.air + h * (self.delivered + exchange) / self.air_capacity
-            mass = self.mass + h * (-exchange + self.gain(self.t)) / self.mass_capacity
+            to_air = self.coupling * (self.mass - self.air)
+            to_wall = self.wall_coupling * (self.mass - self.wall)
+            air = self.air + h * (self.delivered + to_air + self.gain(self.t)) / (
+                self.air_capacity
+            )
+            mass = self.mass + h * (-to_air - to_wall) / self.mass_capacity
+            wall = self.wall + h * to_wall / self.wall_capacity
             self.delivered += (
                 h * (self.power - self.delivered) / (self.heat_delay_min / 60)
             )
-            self.air, self.mass = air, mass
+            self.air, self.mass, self.wall = air, mass, wall
             self.t += seconds / steps

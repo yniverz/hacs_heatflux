@@ -57,6 +57,7 @@ def _gain_attrs(engine: HeatFluxEngine) -> dict[str, Any]:
 def _estimated_attrs(engine: HeatFluxEngine) -> dict[str, Any]:
     return {
         "air_temperature": _round(engine.air_temperature, 2),
+        "wall_temperature": _round(engine.wall_temperature, 2),
         "rate": _round(engine.estimated_rate, 3),
         "air_in_1h_without_ac": _round(engine.settled_temperature, 2),
     }
@@ -68,9 +69,12 @@ def _capacity_attrs(engine: HeatFluxEngine) -> dict[str, Any]:
     return {
         "air_heat_capacity": _round(p.air_capacity, 0) if p else None,
         "mass_heat_capacity": _round(p.mass_capacity, 0) if p else None,
+        "wall_heat_capacity": _round(p.wall_capacity, 0) if p else None,
         "coupling": _round(p.coupling, 0) if p else None,
+        "wall_coupling": _round(p.wall_coupling, 0) if p else None,
         "air_time_constant_min": _round(p.air_time_constant, 1) if p else None,
         "mass_time_constant_h": _round(p.mass_time_constant, 2) if p else None,
+        "wall_time_constant_h": _round(p.wall_time_constant, 2) if p else None,
         "heat_delay_min": _round(p.heat_delay, 1) if p else None,
         "gain_noise": _round(p.gain_noise, 0) if p else None,
         "forecast_error_15min": _round(errors[0], 3),
@@ -159,6 +163,16 @@ SENSORS: tuple[HeatFluxSensorDescription, ...] = (
         attrs_fn=_estimated_attrs,
     ),
     HeatFluxSensorDescription(
+        key="wall_temperature",
+        translation_key="wall_temperature",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=1,
+        value_fn=lambda e: _round(e.wall_temperature, 2),
+    ),
+    HeatFluxSensorDescription(
         key="temperature_rate",
         translation_key="temperature_rate",
         state_class=SensorStateClass.MEASUREMENT,
@@ -192,6 +206,15 @@ SENSORS: tuple[HeatFluxSensorDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         suggested_display_precision=0,
         value_fn=_param("mass_capacity"),
+    ),
+    HeatFluxSensorDescription(
+        key="wall_heat_capacity",
+        translation_key="wall_heat_capacity",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UNIT_CAPACITY,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
+        value_fn=_param("wall_capacity"),
     ),
     HeatFluxSensorDescription(
         key="air_time_constant",

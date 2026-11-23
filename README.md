@@ -9,52 +9,64 @@ room's **real temperature**, live, from only the power of the air conditioner
 and the room temperature. No insulation values, building model or outdoor
 sensor needed for these.
 
-The integration learns a small model of the room (air and mass) from the data
+The integration learns a small model of the room (air, surfaces, walls) from the data
 and keeps updating it. With it, it also forecasts the room temperature and
 tells how much heat the room's air and its furniture/walls hold.
 
 ## How it works
 
-### The room: air and mass
+### The room: air, surfaces and walls
 
-A room isn't one heat store but two:
+A room isn't one heat store but three, in a chain:
 
-- **Air** (plus light things: curtains, the surface of furniture): small heat
-  capacity, heated directly by the AC, reacts within minutes.
-- **Mass** (furniture, wall and floor surfaces): large heat capacity, only
-  heated through contact with the air.
+- **Air** (plus light things like curtains): small heat capacity, heated
+  directly by the AC, reacts within minutes.
+- **Surfaces** (furniture, the surface layer of walls, floor and ceiling):
+  heated through contact with the air within about an hour. Their temperature
+  is what a thermometer on a surface shows: the room's **real temperature**.
+- **Walls** (the deeper layers of walls, floor and ceiling): follow the
+  surfaces over many hours and soak up heat during long heating runs.
 
-That's why the room temperature spikes while the AC heats and drops fast
-afterwards: the hot air gives its heat to the colder mass, until both are at
-about the same temperature (the "knee"). After that, both cool slowly
-together. The spike is the air; the slow curve is the room.
+That's why the measured temperature spikes while the AC heats and drops fast
+afterwards: the hot air gives its heat to the colder surfaces. The room loses
+its heat through the air (air leakage, cold air off the windows, the rest of
+the building), so:
+
+- **while the AC heats**, the air is warmer than the surfaces; after hours of
+  heating the surfaces get close to the air temperature;
+- **with the AC off**, the air ends up a little *below* the surfaces.
 
 ```
-air:   C_air  × dT_air/dt  = P_ac,delivered + H × (T_mass − T_air)
-mass:  C_mass × dT_mass/dt = H × (T_air − T_mass) + Q_gain
+air:      C_air  × dT_air/dt  = P_ac,delivered + H × (T_surf − T_air) + Q_gain
+surfaces: C_surf × dT_surf/dt = H × (T_air − T_surf) + H_w × (T_wall − T_surf)
+walls:    C_wall × dT_wall/dt = H_w × (T_surf − T_wall)
 ```
 
 | Symbol | Meaning |
 |---|---|
-| `P_ac,delivered` | AC heat reaching the room (W, negative while cooling). It follows the AC power with a delay: the indoor fan waits for a warm coil. |
-| `H` | how well air and mass exchange heat (W/K) |
-| `C_air`, `C_mass` | heat capacities (Wh/K) |
-| `Q_gain` | **net heat gain**: heat flowing into the room from everything except the AC (walls, windows, air leakage, sun, people, devices). Positive: the room gains heat. Negative: it loses heat. |
+| `P_ac,delivered` | AC heat reaching the room (W, negative while cooling). It follows the AC heat with a delay: the indoor fan waits for a warm coil. |
+| `H`, `H_w` | how well air and surfaces, surfaces and walls exchange heat (W/K) |
+| `C_air`, `C_surf`, `C_wall` | heat capacities (Wh/K) |
+| `Q_gain` | **net heat gain**: heat flowing into the room from everything except the AC (air leakage, windows, the rest of the building, sun, people, devices). Positive: the room gains heat. Negative: it loses heat. |
+
+This structure was chosen on real data. Simpler models (only air and one
+"mass", or the loss on the mass instead of the air) forecast worse, and they
+underestimated the surface temperature by about 2 K after hours of heating,
+compared with surfaces measured with a thermometer.
 
 ### Live estimates
 
 Every 30 seconds a Kalman filter compares the measured temperature with what
 the model expects and estimates:
 
-- the **room temperature** (the mass temperature: where the air settles once
-  the AC's spike has decayed),
+- the **room temperature** (the surfaces),
+- the **wall temperature**,
 - the **net heat gain**,
 - the AC heat that actually reaches the room right now.
 
-During a heating spike the estimated room temperature continues along the
-slow curve; after the knee it matches the measured one. It doesn't need a
-knee to happen: when the AC restarts while the temperature is still falling
-fast, the estimate still knows where it would have settled.
+It doesn't need the temperature to settle: when the AC restarts while the air
+is still falling fast, or runs for hours, the estimate still follows the
+surfaces.
 
 ### Learning the model
 
@@ -64,17 +76,19 @@ recorder**: the recorded states of the input entities are replayed every 30 s
 through the same code as the live readings (for past outdoor temperatures it
 asks Open-Meteo), so with a few recorded days the model is ready within
 seconds. Without recorded data it waits until there are 12 hours with the AC
-switching on and off a few times. It fits the model's parameters (air and mass heat capacity, coupling,
-heat delay, how fast the net heat gain may change) for the **best 15, 30 and
-60 minute forecasts** of the room temperature. It fits again every 6 hours; a
+switching on and off a few times. It fits the model's parameters (the three
+heat capacities and two couplings, the heat delay, how fast the net heat gain
+may change) for the **best 15, 30 and 60 minute forecasts** of the room
+temperature. The wall values are the least certain: the air temperature only
+shows them in long runs and big temperature changes. It fits again every 6 hours; a
 new fit replaces the old one only if it forecasts at least as well. Fitting
 runs in the background and takes seconds (a little longer on a Raspberry Pi).
 
-Tested on 8 days of a real room (12000 BTU split AC heating in 20-minute
-cycles, 0.1 °C sensor): forecasts are within about 0.2 K at 15 to 60 minutes
-(assuming the temperature stays where it is would be off by over 1 K). At
-every AC stop, the estimated room temperature was within 0.16 K of where the
-room actually settled an hour later.
+Tested on two weeks of a real room (12000 BTU split AC, heating in short
+cycles and runs of many hours, 0.1 °C sensor): forecasts are within about
+0.15-0.2 K at 15 to 60 minutes (assuming the temperature stays where it is
+would be off by over 1 K), and after hours of heating the estimated surface
+temperature matched the surfaces measured with a thermometer (22 °C).
 
 ## Electrical power and COP
 
@@ -224,12 +238,14 @@ For a room named *Living room*:
 | Entity | Unit | Notes |
 |--------|------|-------|
 | `sensor.living_room_net_heat_gain` | W | Net heat flow into the room from its surroundings, without the AC. Positive: gaining heat. Negative: losing heat. Attributes: AC heat delivered right now, total heat capacity. |
-| `sensor.living_room_room_temperature_estimated` | °C | The room's real temperature (mass). Attributes: filtered air temperature, rate (K/h), the air temperature in 1 h if the AC stays off. |
+| `sensor.living_room_room_temperature_estimated` | °C | The room's real temperature (surfaces). Attributes: filtered air and wall temperature, rate (K/h), the air temperature in 1 h if the AC stays off. |
+| `sensor.living_room_wall_temperature_estimated` | °C | Diagnostic: the deeper layers of walls, floor and ceiling (a rough estimate). |
 | `sensor.living_room_temperature_rate` | K/h | Slope of the measured temperature over the last 20 minutes. Positive: warming. |
-| `sensor.living_room_heat_capacity` | Wh/K | Air and mass together. Attributes: air and mass heat capacity, coupling (W/K), time constants, heat delay, forecast errors at 15/30/60 min. |
+| `sensor.living_room_heat_capacity` | Wh/K | Air and surfaces together: what heats up within an hour or two. Attributes: all heat capacities and couplings, time constants, heat delay, forecast errors at 15/30/60 min. |
 | `sensor.living_room_air_heat_capacity` | Wh/K | Diagnostic. |
-| `sensor.living_room_mass_heat_capacity` | Wh/K | Diagnostic. |
-| `sensor.living_room_air_time_constant` | min | Diagnostic: how fast the air relaxes to the mass temperature (the spike decay). |
+| `sensor.living_room_surface_heat_capacity` | Wh/K | Diagnostic. |
+| `sensor.living_room_wall_heat_capacity` | Wh/K | Diagnostic, the least certain value. |
+| `sensor.living_room_air_time_constant` | min | Diagnostic: how fast the air relaxes to the surface temperature (the spike decay). |
 | `sensor.living_room_ac_heat_delay` | min | Diagnostic: delay between AC power and heat in the room. |
 | `sensor.living_room_forecast_error_1_h` | K | Diagnostic: RMS error of the model's 1 h forecasts on the history. |
 | `sensor.living_room_ac_heat_output` | W | Thermal power of the AC (signed). Attributes: mode, defrost, coil ready, input power, COP. |

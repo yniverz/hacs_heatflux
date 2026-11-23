@@ -674,13 +674,18 @@ class HeatFluxEngine:
 
     @property
     def capacity(self) -> float | None:
-        """Total heat capacity, air and mass (Wh/K)."""
-        return self.params.total_capacity if self.params else None
+        """Heat capacity of air and surfaces (Wh/K)."""
+        return self.params.room_capacity if self.params else None
 
     @property
     def estimated_temperature(self) -> float | None:
-        """The room's mass temperature (°C)."""
+        """The room's surface temperature (°C)."""
         return self.filter.mass_temperature if self.filter else None
+
+    @property
+    def wall_temperature(self) -> float | None:
+        """The walls' deeper layers (°C)."""
+        return self.filter.wall_temperature if self.filter else None
 
     @property
     def air_temperature(self) -> float | None:

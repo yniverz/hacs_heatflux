@@ -1,7 +1,7 @@
 """The Heat Flux integration.
 
 Net heat flow into or out of a room and its real temperature, from the AC
-power and the room temperature, with a two-node room model (air and mass)
+power and the room temperature, with a room model (air, surfaces, walls)
 learned from the data.
 """
 

@@ -1,4 +1,4 @@
-"""Two-node room model: discretization, filter and fit on a simulated room."""
+"""Room model: discretization, filter and fit on a simulated room."""
 
 from __future__ import annotations
 
@@ -8,32 +8,40 @@ import pytest
 
 from custom_components.heatflux.model import (
     AIR,
-    MASS,
+    DELIVERED,
+    GAIN,
+    SURFACE,
+    WALL,
     RoomFilter,
     RoomParams,
     Series,
     _expm,
+    _matmul,
     discretize,
     fit,
     nelder_mead,
     prediction_cost,
+    steady_covariance,
 )
 
 from .room_sim import SimRoom
 
 TRUE = RoomParams(
-    air_capacity=150.0, mass_capacity=1500.0, coupling=850.0, heat_delay=4.0
+    air_capacity=100.0,
+    mass_capacity=1300.0,
+    wall_capacity=4000.0,
+    coupling=900.0,
+    wall_coupling=650.0,
+    heat_delay=6.0,
 )
 
 
-def simulate(
-    hours: float, step_minutes: int = 2, **kwargs
-) -> tuple[Series, list[float]]:
-    """Series of the simulated room and its true mass temperature."""
+def simulate(hours: float, step_minutes: int = 2, **kwargs):
+    """Series of the simulated room and its true surface temperature."""
     room = SimRoom(**kwargs)
     temperature: list[float | None] = []
     power: list[float] = []
-    mass: list[float] = []
+    surface: list[float] = []
     for _ in range(round(hours * 60 / step_minutes)):
         # Mean AC power over the interval, temperature at its end.
         on_seconds = 0.0
@@ -42,24 +50,24 @@ def simulate(
             room.advance(10.0)
         power.append(room.ac_power * on_seconds / (step_minutes * 60))
         temperature.append(room.measured())
-        mass.append(room.mass)
+        surface.append(room.mass)
     series = Series(
         dt=step_minutes / 60,
         temperature=temperature,
         power=power,
         weight=[True] * len(power),
     )
-    return series, mass
+    return series, surface, room
 
 
 @pytest.fixture(scope="module")
-def two_days() -> tuple[Series, list[float]]:
-    return simulate(48)
+def three_days():
+    return simulate(72, setback=3.0)
 
 
 @pytest.fixture(scope="module")
-def fitted(two_days) -> RoomParams:
-    result = fit(two_days[0])
+def fitted(three_days) -> RoomParams:
+    result = fit(three_days[0])
     assert result is not None
     return result.params
 
@@ -75,20 +83,39 @@ def test_expm_matches_closed_form() -> None:
     assert e[1][1] == pytest.approx(math.exp(0.5), rel=1e-12)
 
 
-def test_discretize_steady_state() -> None:
-    # Constant AC power P and gain Q: both nodes end at the same temperature
-    # rise rate (P + Q) / (C_air + C_mass).
+def test_steady_covariance_solves_the_riccati_equation() -> None:
     d = discretize(TRUE, 1 / 60)
-    x = [20.0, 20.0, -500.0, 0.0]
-    for _ in range(600):
+    f = d.f
+    t2 = 0.08**2 / 60
+    noise = [t2, t2, t2, TRUE.gain_noise**2 / 60, 1e-6]
+    r = TRUE.sensor_noise**2
+    p = steady_covariance(f, noise, r)
+    # P = F (P - P Hᵀ (H P Hᵀ + R)⁻¹ H P) Fᵀ + Q with H = [1, 0, 0, 0, 0].
+    s = p[0][0] + r
+    updated = [[p[i][j] - p[i][0] * p[0][j] / s for j in range(5)] for i in range(5)]
+    fp = _matmul(_matmul(f, updated), [list(col) for col in zip(*f, strict=True)])
+    for i in range(5):
+        for j in range(5):
+            expected = fp[i][j] + (noise[i] if i == j else 0.0)
+            assert p[i][j] == pytest.approx(expected, rel=1e-6, abs=1e-12)
+
+
+def test_discretize_steady_rise() -> None:
+    # Constant AC heat P and gain Q: in the end all three temperatures rise
+    # at (P + Q) / (C_air + C_surf + C_wall).
+    d = discretize(TRUE, 1 / 60)
+    x = [20.0, 20.0, 20.0, -500.0, 0.0]
+    for _ in range(60 * 60):
         x = [
-            sum(d.f[i][j] * x[j] for j in range(4)) + d.g[i] * 2000.0 for i in range(4)
+            sum(d.f[i][j] * x[j] for j in range(5)) + d.g[i] * 2000.0 for i in range(5)
         ]
     before = x[:]
-    x = [sum(d.f[i][j] * x[j] for j in range(4)) + d.g[i] * 2000.0 for i in range(4)]
-    rate = (x[MASS] - before[MASS]) * 60
-    assert rate == pytest.approx(1500 / TRUE.total_capacity, rel=1e-3)
-    assert x[3] == pytest.approx(2000.0)
+    x = [sum(d.f[i][j] * x[j] for j in range(5)) + d.g[i] * 2000.0 for i in range(5)]
+    for node in (AIR, SURFACE, WALL):
+        rate = (x[node] - before[node]) * 60
+        assert rate == pytest.approx(1500 / TRUE.total_capacity, rel=1e-3)
+    assert x[DELIVERED] == pytest.approx(2000.0)
+    assert x[GAIN] == pytest.approx(-500.0)
 
 
 def test_nelder_mead_rosenbrock() -> None:
@@ -104,49 +131,66 @@ def test_nelder_mead_rosenbrock() -> None:
 
 def test_params_round_trip() -> None:
     assert RoomParams.from_dict(TRUE.as_dict()) == TRUE
-    assert TRUE.air_time_constant == pytest.approx(150 / 850 * 60)
-    assert TRUE.total_capacity == 1650
+    assert TRUE.air_time_constant == pytest.approx(100 / 900 * 60)
+    assert TRUE.total_capacity == 5400
+    # Parameters of the older two-node model don't load.
+    with pytest.raises(KeyError):
+        RoomParams.from_dict({"air_capacity": 1, "mass_capacity": 2, "coupling": 3})
 
 
 def test_fit_recovers_the_room(fitted: RoomParams) -> None:
-    assert fitted.air_capacity == pytest.approx(TRUE.air_capacity, rel=0.1)
-    assert fitted.mass_capacity == pytest.approx(TRUE.mass_capacity, rel=0.1)
-    assert fitted.coupling == pytest.approx(TRUE.coupling, rel=0.1)
-    assert fitted.heat_delay == pytest.approx(TRUE.heat_delay, abs=0.5)
-    assert fitted.air_time_constant == pytest.approx(TRUE.air_time_constant, rel=0.1)
+    assert fitted.air_capacity == pytest.approx(TRUE.air_capacity, rel=0.25)
+    assert fitted.mass_capacity == pytest.approx(TRUE.mass_capacity, rel=0.2)
+    assert fitted.coupling == pytest.approx(TRUE.coupling, rel=0.15)
+    assert fitted.heat_delay == pytest.approx(TRUE.heat_delay, abs=1.5)
+    # The walls are only weakly determined by the air temperature: a larger
+    # wall store with a more variable gain forecasts as well. They must just
+    # be the big, slow store; the surface estimate is checked below.
+    assert fitted.wall_capacity > fitted.mass_capacity
+    assert fitted.wall_coupling == pytest.approx(TRUE.wall_coupling, rel=0.5)
 
 
-def test_fit_forecasts_well(two_days, fitted: RoomParams) -> None:
-    series, _ = two_days
+def test_fit_forecasts_well(three_days, fitted: RoomParams) -> None:
+    series, _, _ = three_days
     _, rms = prediction_cost(fitted, series)
     # Sensor resolution alone is ~0.03 K; persistence would be off by ~1 K.
     assert max(rms) < 0.08
 
 
-def test_filter_estimates_mass_and_gain(two_days, fitted: RoomParams) -> None:
-    series, mass = two_days
-    room = SimRoom()
+def test_filter_estimates_surfaces_and_gain(three_days, fitted: RoomParams) -> None:
+    series, surface, room = three_days
     f = RoomFilter(fitted)
     errors = []
     for i, (measured, power) in enumerate(
         zip(series.temperature, series.power, strict=True)
     ):
         f.step(series.dt, power, measured)
-        if i * series.dt > 6:  # after the filter settled
-            errors.append(abs(f.mass_temperature - mass[i]))
-    assert sum(errors) / len(errors) < 0.05
-    assert max(errors) < 0.15
-    t = len(series) * series.dt * 3600
-    assert f.net_gain == pytest.approx(room.gain(t), abs=150)
+        if i * series.dt > 12:  # after the filter settled
+            errors.append(abs(f.mass_temperature - surface[i]))
+    assert sum(errors) / len(errors) < 0.1
+    assert max(errors) < 0.3
+    assert f.net_gain == pytest.approx(room.gain(room.t), abs=250)
+    assert f.wall_temperature == pytest.approx(room.wall, abs=1.0)
 
 
-def test_forecast_without_ac_settles_on_mass(fitted: RoomParams) -> None:
-    f = RoomFilter(fitted)
-    f.x = [23.0, 20.0, 0.0, 0.0]  # just after a heating spike
-    x = f.forecast(1.0)
-    # The air falls back to the mass, which barely moved.
-    assert x[AIR] == pytest.approx(x[MASS], abs=0.05)
-    assert x[MASS] == pytest.approx(20.0 + 3.0 * 150 / 1650, abs=0.15)
+def test_long_run_surfaces_catch_up() -> None:
+    """Hours of heating: the surfaces get close to the air (the case where
+    the two-node model drifted)."""
+    f = RoomFilter(TRUE)
+    f.x = [20.0, 20.0, 20.0, -600.0, 0.0]
+    x = f.forecast(6.0, power=1500.0)
+    gap = x[AIR] - x[SURFACE]
+    # Air above surfaces by (P + Q) / H, not by P / H.
+    assert gap == pytest.approx((1500 - 600) / TRUE.coupling, abs=0.15)
+    assert x[SURFACE] > x[WALL] > 20.0
+
+
+def test_without_ac_the_air_ends_below_the_surfaces() -> None:
+    f = RoomFilter(TRUE)
+    f.x = [21.0, 21.0, 21.0, -600.0, 0.0]
+    x = f.forecast(3.0)
+    assert x[AIR] < x[SURFACE] < x[WALL]
+    assert x[SURFACE] - x[AIR] == pytest.approx(600 / TRUE.coupling, abs=0.15)
 
 
 def test_filter_reset_and_gaps() -> None:
@@ -155,12 +199,13 @@ def test_filter_reset_and_gaps() -> None:
     f.step(1 / 60, 0.0, None)
     assert not f.ready
     f.step(1 / 60, 0.0, 21.0)
-    assert f.air_temperature == 21.0
-    assert f.mass_temperature == 21.0
+    assert f.air_temperature == pytest.approx(21.0)
+    assert f.mass_temperature == pytest.approx(21.0)
+    assert f.wall_temperature == pytest.approx(21.0)
     f.step(1 / 60, 0.0, None)  # missing reading: prediction only
     assert f.ready
 
 
 def test_fit_needs_enough_data() -> None:
-    series, _ = simulate(4)
+    series, _, _ = simulate(4)
     assert fit(series) is None

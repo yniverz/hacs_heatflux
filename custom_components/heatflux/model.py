@@ -1,109 +1,130 @@
-"""Two-node room model: air and mass, a Kalman filter and a parameter fit.
+"""Room model: air, surfaces and walls, a Kalman filter and a parameter fit.
 
-The room is two heat stores:
+The room is three heat stores in a chain:
 
-    air:   C_air  × dT_air/dt  = P_ac,delivered + H × (T_mass − T_air) + s × Q
-    mass:  C_mass × dT_mass/dt = H × (T_air − T_mass) + (1 − s) × Q
+    air:      C_air  × dT_air/dt  = P_ac,delivered + H × (T_surf − T_air) + Q
+    surfaces: C_surf × dT_surf/dt = H × (T_air − T_surf) + H_w × (T_wall − T_surf)
+    walls:    C_wall × dT_wall/dt = H_w × (T_surf − T_wall)
 
-P_ac,delivered follows the AC power with a first-order delay (the indoor fan
-waits for a warm coil, the coil keeps heating a little after the stop). Q is
-the net heat flow into the room from everything but the AC (walls, windows,
-sun, people), modelled as a slow random walk.
+- The AC heats the air. P_ac,delivered follows its heat output with a
+  first-order delay (the indoor fan waits for a warm coil).
+- The surfaces (furniture, the surface layer of walls, floor and ceiling)
+  exchange heat with the air quickly. Their temperature is what a thermometer
+  on a surface shows: the room's "real" temperature.
+- The walls (deeper layers of walls, floor and ceiling) follow the surfaces
+  slowly and soak up heat over hours of heating.
+- Q is the net heat flow into the room from everything but the AC (air
+  leakage, windows, the rest of the building, sun, people), as a slow random
+  walk. It acts on the air: in long runs the surfaces get close to the air
+  temperature, and with the AC off the air ends up a bit below the surfaces.
 
-A Kalman filter estimates T_air, T_mass, Q and the delivered AC power from
-the measured (air) temperature. The parameters are fitted by maximum
-likelihood of the filter's prediction errors over a few days of samples.
+This structure was chosen on real data: it forecasts best, and only with the
+loss on the air did the estimated surface temperature match surfaces measured
+with a thermometer after hours of heating.
 
-Plain Python on purpose (4×4 matrices): no numpy needed. Times in hours,
-temperatures in °C, powers in W, heat capacities in Wh/K, H in W/K.
+A Kalman filter estimates the three temperatures, Q and the delivered AC heat
+from the measured (air) temperature. The parameters are fitted for the best
+15-60 min forecasts over a few days of samples.
+
+Plain Python on purpose (5×5 matrices): no numpy needed. Times in hours,
+temperatures in °C, powers in W, heat capacities in Wh/K, couplings in W/K.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import math
 
 Matrix = list[list[float]]
 Vector = list[float]
 
-N = 4  # states: air temperature, mass temperature, gain Q, delivered AC power
-AIR, MASS, GAIN, DELIVERED = range(N)
+# States: air, surface and wall temperature, gain Q, delivered AC heat.
+N = 5
+AIR, SURFACE, WALL, GAIN, DELIVERED = range(N)
+MASS = SURFACE  # the "room temperature"
 
-# Random walk of the two temperatures (K/√h): small model errors.
+# Random walk of the temperatures (K/√h): small model errors.
 TEMPERATURE_NOISE = 0.08
 
 
 @dataclass(frozen=True)
 class RoomParams:
-    """Parameters of the two-node model."""
+    """Parameters of the room model."""
 
-    air_capacity: float = 50.0  # Wh/K
-    mass_capacity: float = 400.0  # Wh/K
-    coupling: float = 200.0  # W/K
-    heat_delay: float = 3.0  # min, time constant of the delivered AC power
-    # Share of Q that enters the air node. It doesn't change any air
-    # temperature forecast (the data can't tell), but it shifts the mass
-    # temperature. At 0 the air settles exactly onto the mass temperature
-    # once the AC's spike has decayed, which is what "real temperature"
-    # means here; that also predicted the settled temperature best.
-    gain_share_air: float = 0.0
-    gain_noise: float = 40.0  # W/√h, how fast Q may change
+    air_capacity: float = 100.0  # Wh/K
+    mass_capacity: float = 1300.0  # Wh/K, surfaces
+    wall_capacity: float = 4000.0  # Wh/K
+    coupling: float = 900.0  # W/K, air ↔ surfaces
+    wall_coupling: float = 650.0  # W/K, surfaces ↔ walls
+    heat_delay: float = 6.0  # min, time constant of the delivered AC heat
+    gain_noise: float = 30.0  # W/√h, how fast Q may change
     # Only the ratio to gain_noise and TEMPERATURE_NOISE matters for the
     # filter, so this one stays fixed and gain_noise is fitted.
     sensor_noise: float = 0.3  # K
 
     @property
     def air_time_constant(self) -> float:
-        """Minutes for the air to relax towards the mass temperature."""
+        """Minutes for the air to relax towards the surface temperature."""
         return self.air_capacity / self.coupling * 60
 
     @property
     def mass_time_constant(self) -> float:
-        """Hours for the mass to follow the air."""
+        """Hours for the surfaces to follow the air."""
         return self.mass_capacity / self.coupling
 
     @property
+    def wall_time_constant(self) -> float:
+        """Hours for the walls to follow the surfaces."""
+        return self.wall_capacity / self.wall_coupling
+
+    @property
     def total_capacity(self) -> float:
-        """Air and mass together (Wh/K)."""
+        """All three together (Wh/K)."""
+        return self.air_capacity + self.mass_capacity + self.wall_capacity
+
+    @property
+    def room_capacity(self) -> float:
+        """Air and surfaces: what heats up within an hour or two (Wh/K).
+
+        The walls are left out: their values are only loosely determined by
+        the air temperature, and they matter over many hours.
+        """
         return self.air_capacity + self.mass_capacity
 
     def as_dict(self) -> dict[str, float]:
         """For storage."""
-        return {
-            "air_capacity": self.air_capacity,
-            "mass_capacity": self.mass_capacity,
-            "coupling": self.coupling,
-            "heat_delay": self.heat_delay,
-            "gain_share_air": self.gain_share_air,
-            "gain_noise": self.gain_noise,
-            "sensor_noise": self.sensor_noise,
-        }
+        return {f.name: getattr(self, f.name) for f in fields(self)}
 
     @classmethod
     def from_dict(cls, data: dict) -> RoomParams:
-        """From storage."""
-        return cls(**{k: float(data[k]) for k in cls().as_dict()})
+        """From storage; raises for parameters of an older model."""
+        return cls(**{f.name: float(data[f.name]) for f in fields(cls)})
 
 
 # Fitted as logarithms.
+_FITTED = (
+    "air_capacity",
+    "mass_capacity",
+    "wall_capacity",
+    "coupling",
+    "wall_coupling",
+    "heat_delay",
+    "gain_noise",
+)
 _BOUNDS = {
     "air_capacity": (2.0, 5000.0),
     "mass_capacity": (10.0, 50000.0),
-    "coupling": (2.0, 5000.0),
+    "wall_capacity": (10.0, 200000.0),
+    "coupling": (2.0, 10000.0),
+    "wall_coupling": (1.0, 10000.0),
     "heat_delay": (0.2, 30.0),
     "gain_noise": (1.0, 5000.0),
 }
 
 
 def _to_vector(p: RoomParams) -> Vector:
-    return [
-        math.log(p.air_capacity),
-        math.log(p.mass_capacity),
-        math.log(p.coupling),
-        math.log(p.heat_delay),
-        math.log(p.gain_noise),
-    ]
+    return [math.log(getattr(p, key)) for key in _FITTED]
 
 
 def _from_vector(v: Sequence[float]) -> RoomParams:
@@ -112,11 +133,7 @@ def _from_vector(v: Sequence[float]) -> RoomParams:
         return min(max(math.exp(min(max(x, -50), 50)), low), high)
 
     return RoomParams(
-        air_capacity=bounded("air_capacity", v[0]),
-        mass_capacity=bounded("mass_capacity", v[1]),
-        coupling=bounded("coupling", v[2]),
-        heat_delay=bounded("heat_delay", v[3]),
-        gain_noise=bounded("gain_noise", v[4]),
+        **{key: bounded(key, x) for key, x in zip(_FITTED, v, strict=True)}
     )
 
 
@@ -164,63 +181,95 @@ class Discrete:
 
 def discretize(p: RoomParams, dt: float) -> Discrete:
     """Exact discretization of the model for a time step of dt hours."""
-    ca, cm, h = p.air_capacity, p.mass_capacity, p.coupling
-    s = p.gain_share_air
+    ca, cs, cw = p.air_capacity, p.mass_capacity, p.wall_capacity
+    h, hw = p.coupling, p.wall_coupling
     tau = p.heat_delay / 60
     # Augmented [[A, B], [0, 0]] gives F and G in one exponential.
     a = [
-        [-h / ca, h / ca, s / ca, 1 / ca, 0.0],
-        [h / cm, -h / cm, (1 - s) / cm, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, -1 / tau, 1 / tau],
-        [0.0, 0.0, 0.0, 0.0, 0.0],
+        [-h / ca, h / ca, 0.0, 1 / ca, 1 / ca, 0.0],
+        [h / cs, -(h + hw) / cs, hw / cs, 0.0, 0.0, 0.0],
+        [0.0, hw / cw, -hw / cw, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, -1 / tau, 1 / tau],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     ]
     e = _expm([[x * dt for x in row] for row in a])
     f = [row[:N] for row in e[:N]]
     g = [e[i][N] for i in range(N)]
 
-    noise = [
-        TEMPERATURE_NOISE**2 * dt,
-        TEMPERATURE_NOISE**2 * dt,
-        p.gain_noise**2 * dt,
-        1e-6,
-    ]
+    t2 = TEMPERATURE_NOISE**2 * dt
+    noise = [t2, t2, t2, p.gain_noise**2 * dt, 1e-6]
     r = p.sensor_noise**2
-    # Riccati iteration to the steady-state predicted covariance.
-    cov = [[0.0] * N for _ in range(N)]
-    for i in range(N):
-        cov[i][i] = [1.0, 4.0, 300.0**2, 1.0][i]
-    gain = [0.0] * N
-    variance = r
-    for _ in range(5000):
-        variance = cov[0][0] + r
-        gain = [cov[i][0] / variance for i in range(N)]
-        updated = [
-            [cov[i][j] - gain[i] * cov[0][j] for j in range(N)] for i in range(N)
-        ]
-        fp = _matmul(f, updated)
-        new = [
-            [
-                sum(fp[i][k] * f[j][k] for k in range(N))
-                + (noise[i] if i == j else 0.0)
-                for j in range(N)
-            ]
-            for i in range(N)
-        ]
-        change = max(abs(new[i][j] - cov[i][j]) for i in range(N) for j in range(N))
-        cov = new
-        if change < 1e-12 * max(1.0, cov[GAIN][GAIN]):
-            break
+    cov = steady_covariance(f, noise, r)
     variance = cov[0][0] + r
     gain = [cov[i][0] / variance for i in range(N)]
     return Discrete(dt, f, g, gain, variance, cov)
 
 
+def _inverse(m: Matrix) -> Matrix:
+    """Inverse of a small matrix (Gauss-Jordan with partial pivoting)."""
+    n = len(m)
+    rows = [
+        [*row, *(1.0 if i == j else 0.0 for j in range(n))] for i, row in enumerate(m)
+    ]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(rows[r][col]))
+        rows[col], rows[pivot] = rows[pivot], rows[col]
+        scale = rows[col][col]
+        rows[col] = [x / scale for x in rows[col]]
+        for r in range(n):
+            if r != col and rows[r][col]:
+                factor = rows[r][col]
+                rows[r] = [
+                    a - factor * b for a, b in zip(rows[r], rows[col], strict=True)
+                ]
+    return [row[n:] for row in rows]
+
+
+def steady_covariance(f: Matrix, noise: Sequence[float], r: float) -> Matrix:
+    """Steady-state predicted covariance of the filter (discrete Riccati).
+
+    Solved with the structure-preserving doubling algorithm: every iteration
+    doubles the time span covered, so even the slow wall mode (hours, at
+    minute steps) converges in a few dozen iterations.
+    """
+    n = len(f)
+    identity = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    a = [[f[j][i] for j in range(n)] for i in range(n)]  # Fᵀ
+    g = [[0.0] * n for _ in range(n)]
+    g[0][0] = 1.0 / r  # Hᵀ R⁻¹ H, measurement of the air temperature
+    h = [[noise[i] if i == j else 0.0 for j in range(n)] for i in range(n)]
+    for _ in range(64):
+        w = _inverse(
+            [
+                [
+                    identity[i][j] + sum(g[i][k] * h[k][j] for k in range(n))
+                    for j in range(n)
+                ]
+                for i in range(n)
+            ]
+        )
+        aw = _matmul(a, w)
+        a_t = [[a[j][i] for j in range(n)] for i in range(n)]
+        new_g = _matmul(_matmul(aw, g), a_t)
+        new_h = _matmul(_matmul(a_t, h), _matmul(w, a))
+        new_a = _matmul(aw, a)
+        g = [[g[i][j] + new_g[i][j] for j in range(n)] for i in range(n)]
+        change = max(abs(x) for row in new_h for x in row)
+        h = [[h[i][j] + new_h[i][j] for j in range(n)] for i in range(n)]
+        a = new_a
+        if change < 1e-13 * max(1.0, max(abs(x) for row in h for x in row)):
+            break
+    # Symmetrize against rounding.
+    return [[(h[i][j] + h[j][i]) / 2 for j in range(n)] for i in range(n)]
+
+
 def _predict(d: Discrete, x: Vector, power: float) -> Vector:
     f, g = d.f, d.g
+    x0, x1, x2, x3, x4 = x
     return [
-        f[i][0] * x[0] + f[i][1] * x[1] + f[i][2] * x[2] + f[i][3] * x[3] + g[i] * power
-        for i in range(N)
+        row[0] * x0 + row[1] * x1 + row[2] * x2 + row[3] * x3 + row[4] * x4 + gi * power
+        for row, gi in zip(f, g, strict=True)
     ]
 
 
@@ -228,7 +277,7 @@ def _predict(d: Discrete, x: Vector, power: float) -> Vector:
 
 
 class RoomFilter:
-    """Live estimate of air and mass temperature, net heat gain and AC heat."""
+    """Live estimate of the temperatures, the net heat gain and the AC heat."""
 
     def __init__(self, params: RoomParams) -> None:
         """Initialize; call reset() with the first temperature."""
@@ -248,8 +297,8 @@ class RoomFilter:
     def reset(
         self, temperature: float, gain: float = 0.0, delivered: float = 0.0
     ) -> None:
-        """Start from a measured temperature (mass assumed at the same)."""
-        self.x = [temperature, temperature, gain, delivered]
+        """Start from a measured temperature (surfaces and walls the same)."""
+        self.x = [temperature, temperature, temperature, gain, delivered]
 
     def step(self, dt: float, power: float, measured: float | None) -> None:
         """Advance by dt hours with the AC power, then correct with a measurement."""
@@ -289,8 +338,13 @@ class RoomFilter:
 
     @property
     def mass_temperature(self) -> float | None:
-        """Estimated temperature of the room's mass (°C)."""
-        return self.x[MASS] if self.x else None
+        """Estimated temperature of the room's surfaces (°C)."""
+        return self.x[SURFACE] if self.x else None
+
+    @property
+    def wall_temperature(self) -> float | None:
+        """Estimated temperature of the walls' deeper layers (°C)."""
+        return self.x[WALL] if self.x else None
 
     @property
     def net_gain(self) -> float | None:
@@ -303,13 +357,14 @@ class RoomFilter:
         return self.x[DELIVERED] if self.x else None
 
     def mass_rate(self) -> float | None:
-        """Rate of change of the mass temperature (K/h)."""
+        """Rate of change of the surface temperature (K/h)."""
         if not self.x:
             return None
         p = self.params
         x = self.x
         return (
-            p.coupling * (x[AIR] - x[MASS]) + (1 - p.gain_share_air) * x[GAIN]
+            p.coupling * (x[AIR] - x[SURFACE])
+            + p.wall_coupling * (x[WALL] - x[SURFACE])
         ) / p.mass_capacity
 
 
@@ -352,46 +407,6 @@ class FitResult:
 BURN_IN_HOURS = 3.0
 
 
-def negative_log_likelihood(p: RoomParams, series: Series) -> tuple[float, float, int]:
-    """Gaussian negative log-likelihood of the filter's innovations.
-
-    Returns the cost per counted sample, the rms innovation and the count.
-    """
-    d = discretize(p, series.dt)
-    first = next((t for t in series.temperature if t is not None), None)
-    if first is None:
-        return math.inf, math.inf, 0
-    x = [first, first, 0.0, series.power[0]]
-    burn = BURN_IN_HOURS / series.dt
-    f0, f1, f2, f3 = d.f
-    g = d.g
-    k = d.gain
-    total = 0.0
-    count = 0
-    for i, (measured, power) in enumerate(
-        zip(series.temperature, series.power, strict=True)
-    ):
-        x0, x1, x2, x3 = x
-        x = [
-            f0[0] * x0 + f0[1] * x1 + f0[2] * x2 + f0[3] * x3 + g[0] * power,
-            f1[0] * x0 + f1[1] * x1 + f1[2] * x2 + f1[3] * x3 + g[1] * power,
-            f2[0] * x0 + f2[1] * x1 + f2[2] * x2 + f2[3] * x3 + g[2] * power,
-            f3[0] * x0 + f3[1] * x1 + f3[2] * x2 + f3[3] * x3 + g[3] * power,
-        ]
-        if measured is None:
-            continue
-        e = measured - x[0]
-        x = [x[0] + k[0] * e, x[1] + k[1] * e, x[2] + k[2] * e, x[3] + k[3] * e]
-        if i >= burn and series.weight[i]:
-            total += e * e
-            count += 1
-    if count == 0:
-        return math.inf, math.inf, 0
-    # Steady-state filter: the innovation variance is the same for all samples.
-    cost = total / count / d.variance + math.log(d.variance)
-    return cost, math.sqrt(total / count), count
-
-
 HORIZONS = (0.25, 0.5, 1.0)  # h: forecasts the fit optimizes for
 FORECAST_EVERY = 0.25  # h between forecast starts
 
@@ -419,34 +434,48 @@ def prediction_errors(
     errors: list[list[float]] = [[] for _ in horizons]
     if first is None:
         return errors
-    f0, f1, f2, f3 = d.f
-    g0, g1, g2, g3 = d.g
-    k0, k1, k2, k3 = d.gain
-    x0, x1, x2, x3 = first, first, 0.0, powers[0]
+    f0, f1, f2, f3, f4 = d.f
+    g0, g1, g2, g3, g4 = d.g
+    k0, k1, k2, k3, k4 = d.gain
+    a00, a01, a02, a03, a04 = f0
+    a10, a11, a12, a13, a14 = f1
+    a20, a21, a22, a23, a24 = f2
+    a30, a31, a32, a33, a34 = f3
+    a40, a41, a42, a43, a44 = f4
+    x0 = x1 = x2 = first
+    x3, x4 = 0.0, powers[0]
     n = len(powers)
     for i in range(n):
-        power = powers[i]
-        x0, x1, x2, x3 = (
-            f0[0] * x0 + f0[1] * x1 + f0[2] * x2 + f0[3] * x3 + g0 * power,
-            f1[0] * x0 + f1[1] * x1 + f1[2] * x2 + f1[3] * x3 + g1 * power,
-            f2[0] * x0 + f2[1] * x1 + f2[2] * x2 + f2[3] * x3 + g2 * power,
-            f3[0] * x0 + f3[1] * x1 + f3[2] * x2 + f3[3] * x3 + g3 * power,
+        u = powers[i]
+        x0, x1, x2, x3, x4 = (
+            a00 * x0 + a01 * x1 + a02 * x2 + a03 * x3 + a04 * x4 + g0 * u,
+            a10 * x0 + a11 * x1 + a12 * x2 + a13 * x3 + a14 * x4 + g1 * u,
+            a20 * x0 + a21 * x1 + a22 * x2 + a23 * x3 + a24 * x4 + g2 * u,
+            a30 * x0 + a31 * x1 + a32 * x2 + a33 * x3 + a34 * x4 + g3 * u,
+            a40 * x0 + a41 * x1 + a42 * x2 + a43 * x3 + a44 * x4 + g4 * u,
         )
         measured = temps[i]
         if measured is not None:
             e = measured - x0
-            x0, x1, x2, x3 = x0 + k0 * e, x1 + k1 * e, x2 + k2 * e, x3 + k3 * e
+            x0, x1, x2, x3, x4 = (
+                x0 + k0 * e,
+                x1 + k1 * e,
+                x2 + k2 * e,
+                x3 + k3 * e,
+                x4 + k4 * e,
+            )
         if i < burn or (i - burn) % stride or i + longest >= n:
             continue
-        y0, y1, y2, y3 = x0, x1, x2, x3
+        y0, y1, y2, y3, y4 = x0, x1, x2, x3, x4
         h = 0
         for j in range(1, longest + 1):
-            power = powers[i + j]
-            y0, y1, y2, y3 = (
-                f0[0] * y0 + f0[1] * y1 + f0[2] * y2 + f0[3] * y3 + g0 * power,
-                f1[0] * y0 + f1[1] * y1 + f1[2] * y2 + f1[3] * y3 + g1 * power,
-                f2[0] * y0 + f2[1] * y1 + f2[2] * y2 + f2[3] * y3 + g2 * power,
-                f3[0] * y0 + f3[1] * y1 + f3[2] * y2 + f3[3] * y3 + g3 * power,
+            u = powers[i + j]
+            y0, y1, y2, y3, y4 = (
+                a00 * y0 + a01 * y1 + a02 * y2 + a03 * y3 + a04 * y4 + g0 * u,
+                a10 * y0 + a11 * y1 + a12 * y2 + a13 * y3 + a14 * y4 + g1 * u,
+                a20 * y0 + a21 * y1 + a22 * y2 + a23 * y3 + a24 * y4 + g2 * u,
+                a30 * y0 + a31 * y1 + a32 * y2 + a33 * y3 + a34 * y4 + g3 * u,
+                a40 * y0 + a41 * y1 + a42 * y2 + a43 * y3 + a44 * y4 + g4 * u,
             )
             if j == steps[h]:
                 target = temps[i + j]
@@ -526,20 +555,25 @@ def nelder_mead(
 
 
 def initial_guesses(series: Series) -> list[RoomParams]:
-    """Starting points scaled to the typical AC power of this room."""
+    """Starting points scaled to the typical AC heat of this room.
+
+    The ratios come from fits on a real room (about 1.6 kW typical heat).
+    """
     running = sorted(abs(p) for p in series.power if abs(p) > 1)
     typical = running[len(running) // 2] if running else 1000.0
-    # A room heats its air by roughly 5-15 K/h at full AC power.
     base = RoomParams(
-        air_capacity=typical / 15,
-        mass_capacity=typical / 1.5,
-        coupling=typical / 5,
-        gain_noise=typical / 25,
+        air_capacity=typical / 17,
+        mass_capacity=typical * 0.8,
+        wall_capacity=typical * 2.5,
+        coupling=typical / 1.8,
+        wall_coupling=typical / 2.5,
+        heat_delay=6.0,
+        gain_noise=typical / 50,
     )
     return [
         base,
-        replace(base, air_capacity=base.air_capacity * 3, coupling=base.coupling / 2),
-        replace(base, mass_capacity=base.mass_capacity * 4, heat_delay=6.0),
+        replace(base, air_capacity=base.air_capacity * 2, coupling=base.coupling / 2),
+        replace(base, wall_capacity=base.wall_capacity * 3, heat_delay=3.0),
     ]
 
 

@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Add a room",
-        "description": "Net heat flow into or out of a room and the room's real temperature, from the AC power and the room temperature. A model of the room (air and mass) is learned from the data. If Home Assistant's recorder has the last days of the sensors, it is fitted right away; otherwise after about 12 hours with the AC switching on and off. Efficiency (COP) and model settings are under Configure afterwards.",
+        "description": "Net heat flow into or out of a room and the room's real temperature, from the AC power and the room temperature. A model of the room (air, surfaces, walls) is learned from the data. If Home Assistant's recorder has the last days of the sensors, it is fitted right away; otherwise after about 12 hours with the AC switching on and off. Efficiency (COP) and model settings are under Configure afterwards.",
         "data": {
           "name": "Room name",
           "temperature_sensor": "Room temperature",
@@ -71,7 +71,7 @@
           },
           "model": {
             "name": "Room model",
-            "description": "The room is modelled as air and mass (furniture, wall surfaces). Its parameters are fitted to the recent history for the best 15 to 60 minute forecasts.",
+            "description": "The room is modelled as air, surfaces (furniture, the surface of walls, floor and ceiling) and walls (their deeper layers). Its parameters are fitted to the recent history for the best 15 to 60 minute forecasts.",
             "data": {
               "history_days": "History used for fitting",
               "refit_hours": "Fit again every",
@@ -130,7 +130,7 @@
         "name": "Air heat capacity"
       },
       "mass_heat_capacity": {
-        "name": "Mass heat capacity"
+        "name": "Surface heat capacity"
       },
       "air_time_constant": {
         "name": "Air time constant"
@@ -158,6 +158,12 @@
           "fitting": "Fitting",
           "ready": "Ready"
         }
+      },
+      "wall_temperature": {
+        "name": "Wall temperature (estimated)"
+      },
+      "wall_heat_capacity": {
+        "name": "Wall heat capacity"
       }
     },
     "binary_sensor": {
