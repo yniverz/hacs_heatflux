@@ -127,11 +127,11 @@ class MinuteHistory:
             self._settle_until = minute + GAP_SETTLE_MINUTES
         expected = self.start + len(self)
         if minute > expected:
-            # Missing minutes: no temperature, power unknown (held), no weight.
-            held = self.power[-1] if self.power else 0.0
+            # Missing minutes: no temperature, no weight, and no AC heat (a
+            # gap is usually a power outage, and the AC was off then too).
             for _ in range(min(minute - expected, self.max_minutes)):
                 self.temperature.append(None)
-                self.power.append(held)
+                self.power.append(0.0)
                 self.coil.append(None)
                 self.weight.append(False)
             if minute - expected > self.max_minutes:

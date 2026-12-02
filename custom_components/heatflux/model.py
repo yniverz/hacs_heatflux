@@ -47,6 +47,19 @@ MASS = SURFACE  # the "room temperature"
 # Random walk of the temperatures (K/√h): small model errors.
 TEMPERATURE_NOISE = 0.08
 
+# Readings this far (K) from the expected air temperature are ignored: a
+# sensor restarting after a power outage can read 15 K low for an hour.
+# Normal readings are within a few tenths. If a deviation lasts longer than
+# RESYNC_HOURS, the air temperature is taken over as it is (only the air;
+# surfaces and walls keep their slow estimate).
+GATE = 3.0
+RESYNC_HOURS = 1.0
+# After this long without readings (a power outage, the sensor offline), the
+# sensor's next readings are not used for SENSOR_SETTLE_HOURS: sensors that
+# cold-start often read too low at first and creep back for a while.
+GAP_HOURS = 10 / 60
+SENSOR_SETTLE_HOURS = 1.5
+
 
 @dataclass(frozen=True)
 class RoomParams:
@@ -285,6 +298,10 @@ class RoomFilter:
         self._discrete: dict[float, Discrete] = {}
         self.x: Vector | None = None
         self.innovation: float | None = None
+        self.rejected_hours = 0.0  # how long readings have been implausible
+        self._rejecting = False
+        self._without_reading = 0.0  # hours since the last reading
+        self._settle = 0.0  # hours of readings still to ignore after a gap
 
     def _model(self, dt: float) -> Discrete:
         key = round(dt * 3600)
@@ -301,7 +318,12 @@ class RoomFilter:
         self.x = [temperature, temperature, temperature, gain, delivered]
 
     def step(self, dt: float, power: float, measured: float | None) -> None:
-        """Advance by dt hours with the AC power, then correct with a measurement."""
+        """Advance by dt hours with the AC power, then correct with a measurement.
+
+        The reading is not used during SENSOR_SETTLE_HOURS after a gap of at
+        least GAP_HOURS, nor when it is implausible (GATE), unless that has
+        lasted RESYNC_HOURS: then only the air temperature is set to it.
+        """
         if self.x is None:
             if measured is None:
                 return
@@ -309,11 +331,35 @@ class RoomFilter:
         assert self.x is not None
         d = self._model(dt)
         x = _predict(d, self.x, power)
-        if measured is not None:
-            e = measured - x[AIR]
-            self.innovation = e
+        if measured is None:
+            self._without_reading += dt
+            self.x = x
+            return
+        gap = self._without_reading + dt >= GAP_HOURS
+        self._without_reading = 0.0
+        e = measured - x[AIR]
+        self.innovation = e
+        if gap:
+            self._settle = SENSOR_SETTLE_HOURS
+        elif self._settle > 0:
+            self._settle -= dt
+        elif abs(e) <= GATE:
+            self._rejecting = False
+            self.rejected_hours = 0.0
             x = [x[i] + d.gain[i] * e for i in range(N)]
+        else:
+            self.rejected_hours = self.rejected_hours + dt if self._rejecting else 0.0
+            self._rejecting = True
+            if self.rejected_hours >= RESYNC_HOURS:
+                self._rejecting = False
+                self.rejected_hours = 0.0
+                x[AIR] = measured
         self.x = x
+
+    @property
+    def rejecting(self) -> bool:
+        """Whether the last reading was ignored (implausible or settling)."""
+        return self._rejecting or self._settle > 0
 
     def forecast(
         self, hours: float, power: float = 0.0, step: float = 1 / 60
@@ -368,9 +414,28 @@ class RoomFilter:
         ) / p.mass_capacity
 
 
+def initial_state(series: Series) -> Vector | None:
+    """Starting state for a run over a series.
+
+    The air starts at the first reading; surfaces and walls at the median of
+    the first 12 hours. Walls take days to forget a wrong start, and the
+    first reading can be a sensor fault (a window starting right after a
+    power outage).
+    """
+    first = next((t for t in series.temperature if t is not None), None)
+    if first is None:
+        return None
+    head = sorted(
+        t for t in series.temperature[: round(12 / series.dt)] if t is not None
+    )
+    slow = head[len(head) // 2]
+    return [first, slow, slow, 0.0, series.power[0]]
+
+
 def warm_state(params: RoomParams, series: Series) -> Vector | None:
     """Filter state after running over the series (warm start after a fit)."""
     f = RoomFilter(params)
+    f.x = initial_state(series)
     for measured, power in zip(series.temperature, series.power, strict=True):
         f.step(series.dt, power, measured)
     return f.x
@@ -422,7 +487,8 @@ def prediction_errors(
     The filter runs over the series; every `every` hours a forecast starts
     from the filtered state and runs with the real AC power (and the gain
     held constant). Its error against the measured temperature at each
-    horizon is collected.
+    horizon is collected. Readings the filter finds implausible (GATE) are
+    left out like in the live filter: they are sensor faults, not weather.
     """
     d = discretize(p, series.dt)
     steps = [max(1, round(h / series.dt)) for h in horizons]
@@ -442,9 +508,17 @@ def prediction_errors(
     a20, a21, a22, a23, a24 = f2
     a30, a31, a32, a33, a34 = f3
     a40, a41, a42, a43, a44 = f4
-    x0 = x1 = x2 = first
-    x3, x4 = 0.0, powers[0]
+    x0, x1, x2, x3, x4 = initial_state(series) or (first, first, first, 0.0, 0.0)
     n = len(powers)
+    dt = series.dt
+    rejected = 0.0
+    rejecting = False
+    without = 0.0
+    settle = 0.0
+    # Pass 1: the filter. Implausible readings (sensor faults) are neither
+    # used by it nor, in pass 2, as forecast targets.
+    gated = [False] * n
+    states: list[tuple[float, float, float, float, float]] = []
     for i in range(n):
         u = powers[i]
         x0, x1, x2, x3, x4 = (
@@ -455,18 +529,38 @@ def prediction_errors(
             a40 * x0 + a41 * x1 + a42 * x2 + a43 * x3 + a44 * x4 + g4 * u,
         )
         measured = temps[i]
-        if measured is not None:
+        if measured is None:
+            without += dt
+        else:
+            gap = without + dt >= GAP_HOURS
+            without = 0.0
             e = measured - x0
-            x0, x1, x2, x3, x4 = (
-                x0 + k0 * e,
-                x1 + k1 * e,
-                x2 + k2 * e,
-                x3 + k3 * e,
-                x4 + k4 * e,
-            )
-        if i < burn or (i - burn) % stride or i + longest >= n:
-            continue
-        y0, y1, y2, y3, y4 = x0, x1, x2, x3, x4
+            if gap:
+                settle = SENSOR_SETTLE_HOURS
+                gated[i] = True
+            elif settle > 0:
+                settle -= dt
+                gated[i] = True
+            elif -GATE <= e <= GATE:
+                rejecting = False
+                x0, x1, x2, x3, x4 = (
+                    x0 + k0 * e,
+                    x1 + k1 * e,
+                    x2 + k2 * e,
+                    x3 + k3 * e,
+                    x4 + k4 * e,
+                )
+            else:
+                gated[i] = True
+                rejected = rejected + dt if rejecting else 0.0
+                rejecting = True
+                if rejected >= RESYNC_HOURS:
+                    rejecting = False
+                    x0 = measured
+        states.append((x0, x1, x2, x3, x4))
+    # Pass 2: forecasts from the filtered states with the real AC power.
+    for i in range(burn, n - longest, stride):
+        y0, y1, y2, y3, y4 = states[i]
         h = 0
         for j in range(1, longest + 1):
             u = powers[i + j]
@@ -479,7 +573,7 @@ def prediction_errors(
             )
             if j == steps[h]:
                 target = temps[i + j]
-                if target is not None and weight[i + j]:
+                if target is not None and weight[i + j] and not gated[i + j]:
                     errors[h].append(y0 - target)
                 h += 1
                 if h == len(steps):

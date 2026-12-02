@@ -68,6 +68,22 @@ It doesn't need the temperature to settle: when the AC restarts while the air
 is still falling fast, or runs for hours, the estimate still follows the
 surfaces.
 
+### Sensor faults and power outages
+
+- **Readings more than 3 K away from what the model expects are ignored.**
+  Normal readings are within a few tenths. If such a deviation lasts longer
+  than an hour, the air temperature is taken over as it is (surfaces and
+  walls keep their slow estimate).
+- **After a gap of 10 minutes or more** (a power outage, Home Assistant or the
+  sensor offline), the model carries the room across the gap with the AC
+  off, and the sensor's readings are not used for the first 90 minutes.
+  Sensors that correct for their own heating (like a BME688) read far too low
+  after a cold start until their board has warmed up.
+- **Fits use the same rules**, and start surfaces and walls at the median of
+  the first 12 hours, so a fault at the start of the 4-day window can't bend
+  the parameters.
+- The model status shows `readings_ignored` while readings are not used.
+
 ### Learning the model
 
 The integration keeps a per-minute history (default: 4 days, kept across

@@ -66,6 +66,7 @@ from .const import (
     FIT_STEP_MINUTES,
     MIN_AC_CHANGES,
     MIN_HISTORY_HOURS,
+    MODEL_VERSION,
     OPEN_METEO_INTERVAL_MINUTES,
     OPEN_METEO_URL,
     OUTDOOR_ENTITY,
@@ -310,7 +311,9 @@ class HeatFluxEngine:
                 heat=factors.get("heat"), cool=factors.get("cool")
             )
         fit_info = stored.get("fit") or {}
-        self.last_fit_time = fit_info.get("time")
+        # A fit of an older model version is due again right away.
+        if fit_info.get("model_version") == MODEL_VERSION:
+            self.last_fit_time = fit_info.get("time")
         self.last_fit_outcome = fit_info.get("outcome")
         self._stored_errors = fit_info.get("forecast_errors")
         if self.params is not None:
@@ -643,8 +646,11 @@ class HeatFluxEngine:
         if dt <= 0:
             return
         if dt > FILTER_RESET_HOURS:
-            if measured is not None:
-                self.filter.reset(measured, gain=self.filter.net_gain or 0.0)
+            # A gap (power outage, Home Assistant down): carry the slow
+            # surfaces and walls across it with the AC off, instead of
+            # resetting them to the first reading after it (a restarting
+            # sensor can read far too low for an hour).
+            self.filter.step(dt, 0.0, measured)
             self._update_settled()
             return
         self.filter.step(dt, self._last_power, measured)
@@ -840,6 +846,7 @@ class HeatFluxEngine:
                 {"heat": factors.heat, "cool": factors.cool} if factors else None
             ),
             "fit": {
+                "model_version": MODEL_VERSION,
                 "time": self.last_fit_time,
                 "outcome": self.last_fit_outcome,
                 "forecast_errors": list(errors) if errors else None,

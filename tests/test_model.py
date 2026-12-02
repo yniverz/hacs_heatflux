@@ -209,3 +209,82 @@ def test_filter_reset_and_gaps() -> None:
 def test_fit_needs_enough_data() -> None:
     series, _, _ = simulate(4)
     assert fit(series) is None
+
+
+def _outage(series: Series, surface: list[float], at_hours: float):
+    """A 1.75 h power outage, then a sensor that restarts reading far too low
+    and creeps back over an hour (like a BME688 after a cold start)."""
+    temps = list(series.temperature)
+    power = list(series.power)
+    start = round(at_hours / series.dt)
+    gap = round(1.75 / series.dt)
+    for i in range(start, start + gap):
+        temps[i] = None
+        power[i] = 0.0
+    for k, i in enumerate(range(start + gap, start + gap + round(1.0 / series.dt))):
+        true = temps[i] if temps[i] is not None else surface[i]
+        temps[i] = true - 14.0 * math.exp(-k * series.dt / 0.25)
+    return Series(series.dt, temps, power, list(series.weight)), start + gap
+
+
+def _worst_surface_error(params, series, surface, after):
+    f = RoomFilter(params)
+    worst = 0.0
+    ignored = 0
+    for i, (measured, power) in enumerate(
+        zip(series.temperature, series.power, strict=True)
+    ):
+        f.step(series.dt, power, measured)
+        ignored += f.rejecting
+        if i >= after:
+            worst = max(worst, abs(f.mass_temperature - surface[i]))
+    return worst, ignored
+
+
+def test_sensor_restart_after_outage_is_ignored(three_days, fitted) -> None:
+    series, surface, _ = three_days
+    broken, after = _outage(series, surface, 40.0)
+    # The same outage with a sensor that comes back right.
+    clean_temps = [
+        None if b is None else t
+        for b, t in zip(broken.temperature, series.temperature, strict=True)
+    ]
+    clean = Series(series.dt, clean_temps, broken.power, list(series.weight))
+    worst, ignored = _worst_surface_error(fitted, broken, surface, after)
+    baseline, _ = _worst_surface_error(fitted, clean, surface, after)
+    assert ignored >= round(0.75 / series.dt)
+    # The bogus readings (a 14 K dip) add almost nothing to bridging the gap.
+    assert worst < baseline + 0.15
+
+
+def test_fit_is_not_bent_by_a_sensor_restart(three_days, fitted) -> None:
+    series, surface, _ = three_days
+    broken, _ = _outage(series, surface, 40.0)
+    result = fit(broken, start=fitted, max_evaluations=400, restarts=False)
+    assert result is not None
+    p = result.params
+    assert p.gain_noise > 5  # didn't collapse to the bound
+    assert p.mass_capacity == pytest.approx(fitted.mass_capacity, rel=0.3)
+    assert p.coupling == pytest.approx(fitted.coupling, rel=0.3)
+    assert max(result.forecast_errors) < 0.12
+
+
+def test_lasting_change_is_taken_over_after_an_hour() -> None:
+    f = RoomFilter(TRUE)
+    f.x = [21.0, 21.0, 21.0, -600.0, 0.0]
+    # The sensor now reads 5 K lower for good (e.g. moved next to a window).
+    steps = 0
+    while f.x[AIR] > 17.0 and steps < 200:
+        f.step(1 / 60, 0.0, 16.0)
+        steps += 1
+    assert 55 <= steps <= 65  # ignored for an hour, then the air is taken over
+    assert f.mass_temperature > 19.5  # the surfaces didn't jump
+
+
+def test_gap_is_bridged_without_resetting_the_surfaces() -> None:
+    f = RoomFilter(TRUE)
+    f.x = [22.0, 21.5, 21.0, -800.0, 0.0]
+    f.step(1.75, 0.0, 6.0)  # 1.75 h outage, then a bogus first reading
+    assert f.rejecting
+    assert 19.0 < f.mass_temperature < 21.5
+    assert f.wall_temperature > 20.0

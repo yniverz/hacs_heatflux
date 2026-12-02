@@ -129,6 +129,7 @@ def _status_attrs(engine: HeatFluxEngine) -> dict[str, Any]:
         "last_fit_seconds": _round(engine.last_fit_seconds, 1),
         "last_import": _time(engine.last_import_time),
         "last_import_result": engine.last_import_outcome,
+        "readings_ignored": bool(engine.filter and engine.filter.rejecting),
     }
 
 

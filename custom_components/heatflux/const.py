@@ -67,6 +67,9 @@ DEFAULTS: dict[str, Any] = {
 }
 
 SAMPLE_INTERVAL_SECONDS = 30
+# Bumped when the model or the fit changes: stored fits of older versions are
+# replaced by a fresh fit right after the update.
+MODEL_VERSION = 4
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_INTERVAL_MINUTES = 15
 OUTDOOR_MAX_AGE_HOURS = 2

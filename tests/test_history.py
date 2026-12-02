@@ -137,3 +137,12 @@ def test_coil_factors_need_enough_data() -> None:
     assert h.coil_factors().heat is None
     copy = MinuteHistory.from_dict({**h.as_dict(), "coil": None}, 1000)
     assert copy.coil == [None] * len(h)
+
+
+def test_gap_has_no_ac_heat() -> None:
+    h = MinuteHistory(10_000)
+    fill(h, 10, power=1500.0)
+    fill(h, 5, start=T0 + 40 * 60, power=1500.0)
+    gap = [i for i, t in enumerate(h.temperature) if t is None]
+    assert gap
+    assert all(h.power[i] == 0.0 for i in gap)
