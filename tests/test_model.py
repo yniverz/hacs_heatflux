@@ -17,11 +17,13 @@ from custom_components.heatflux.model import (
     Series,
     _expm,
     _matmul,
+    best_share,
     discretize,
     fit,
     nelder_mead,
     prediction_cost,
     steady_covariance,
+    surface_estimates,
 )
 
 from .room_sim import SimRoom
@@ -288,3 +290,50 @@ def test_gap_is_bridged_without_resetting_the_surfaces() -> None:
     assert f.rejecting
     assert 19.0 < f.mass_temperature < 21.5
     assert f.wall_temperature > 20.0
+
+
+def test_share_moves_the_surfaces_not_the_forecasts(three_days, fitted) -> None:
+    from dataclasses import replace
+
+    series, _, _ = three_days
+    costs = [
+        prediction_cost(replace(fitted, gain_share_air=s), series)[0]
+        for s in (0.0, 0.5, 1.0)
+    ]
+    assert max(costs) - min(costs) < 0.01
+    estimates = surface_estimates(fitted, series, len(series) - 1, (0.0, 1.0))
+    # With the AC off the air ends below the surfaces by share × |Q| / H.
+    assert estimates[1] - estimates[0] > 0.2
+
+
+def test_calibration_recovers_the_share() -> None:
+    """A room whose heat loss splits 50/50: one thermometer reading of the
+    surfaces is enough to find the split."""
+    series, surface, _ = simulate(72, setback=3.0, gain_share_air=0.5)
+    result = fit(series)  # fitted as if all loss were on the air
+    assert result is not None
+    index = len(series) - 5
+    points = [(surface[index], surface_estimates(result.params, series, index))]
+    found = best_share(points)
+    assert found is not None
+    share, error = found
+    assert share == pytest.approx(0.5, abs=0.2)
+    assert error < 0.1
+    # Two readings at different moments agree on it.
+    other = len(series) - 300
+    points.append((surface[other], surface_estimates(result.params, series, other)))
+    share2, _ = best_share(points)
+    assert share2 == pytest.approx(0.5, abs=0.2)
+
+
+def test_best_share_edge_cases() -> None:
+    shares = (0.0, 0.5, 1.0)
+    assert best_share([], shares) is None
+    assert best_share([(20.0, [None, None, None])], shares) is None
+    # Exact match at the end of the range.
+    share, error = best_share([(21.0, [20.0, 20.5, 21.0])], shares)
+    assert share == 1.0
+    assert error == pytest.approx(0.0, abs=1e-9)
+    # Between grid points.
+    share, _ = best_share([(20.25, [20.0, 20.5, 21.0])], shares)
+    assert share == pytest.approx(0.25, abs=0.05)

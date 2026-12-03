@@ -20,7 +20,10 @@ from homeassistant.const import (
     UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv, entity_platform
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+import voluptuous as vol
 
 from . import HeatFluxConfigEntry
 from .engine import HeatFluxEngine, ModelStatus
@@ -55,7 +58,11 @@ def _gain_attrs(engine: HeatFluxEngine) -> dict[str, Any]:
 
 
 def _estimated_attrs(engine: HeatFluxEngine) -> dict[str, Any]:
+    p = engine.params
     return {
+        "loss_share_air": _round(p.gain_share_air, 2) if p else None,
+        "calibration_points": len(engine.calibration),
+        "calibration_error": _round(engine.calibration_error, 2),
         "air_temperature": _round(engine.air_temperature, 2),
         "wall_temperature": _round(engine.wall_temperature, 2),
         "rate": _round(engine.estimated_rate, 3),
@@ -303,12 +310,40 @@ async def async_setup_entry(
         for description in SENSORS
         if engine.electrical or not description.electrical_only
     )
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(
+        "calibrate",
+        {
+            vol.Required("temperature"): vol.Coerce(float),
+            vol.Optional("time"): cv.datetime,
+        },
+        "async_calibrate",
+    )
+    platform.async_register_entity_service(
+        "clear_calibration", {}, "async_clear_calibration"
+    )
 
 
 class HeatFluxSensor(HeatFluxEntity, SensorEntity):
     """A value of the engine."""
 
     entity_description: HeatFluxSensorDescription
+
+    def _calibration_target(self) -> None:
+        if self.entity_description.key != "estimated_temperature":
+            raise ServiceValidationError(
+                "Calibrate on the 'Room temperature (estimated)' sensor"
+            )
+
+    async def async_calibrate(self, temperature: float, time: Any = None) -> None:
+        """Add a surface temperature measured with a thermometer."""
+        self._calibration_target()
+        await self._engine.async_calibrate(temperature, time)
+
+    async def async_clear_calibration(self) -> None:
+        """Forget the thermometer readings."""
+        self._calibration_target()
+        await self._engine.async_clear_calibration()
 
     @property
     def native_value(self) -> Any:

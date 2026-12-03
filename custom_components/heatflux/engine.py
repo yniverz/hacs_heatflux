@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
 import time
@@ -25,6 +25,7 @@ from homeassistant.core import (
     State,
     callback,
 )
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import (
     async_track_state_change_event,
@@ -85,8 +86,10 @@ from .model import (
     RoomFilter,
     RoomParams,
     Series,
+    best_share,
     fit,
     prediction_cost,
+    surface_estimates,
     warm_state,
 )
 from .physics import (
@@ -277,6 +280,10 @@ class HeatFluxEngine:
         self.last_import_time: float | None = None
         self.last_import_outcome: str | None = None
         self._stored_errors: list[float] | None = None
+        # Surface temperatures measured with a thermometer, to calibrate the
+        # share of the heat loss on the air: {t, temperature, estimates}.
+        self.calibration: list[dict[str, Any]] = []
+        self.calibration_error: float | None = None
         self._save_requested: float | None = None
         self.coil_factors: CoilFactors | None = None
         self.filter: RoomFilter | None = None
@@ -306,6 +313,20 @@ class HeatFluxEngine:
                 self.params = RoomParams.from_dict(params)
             except (KeyError, TypeError, ValueError):
                 self.params = None
+        for point in stored.get("calibration") or []:
+            try:
+                self.calibration.append(
+                    {
+                        "t": float(point["t"]),
+                        "temperature": float(point["temperature"]),
+                        "estimates": [
+                            None if e is None else float(e) for e in point["estimates"]
+                        ],
+                    }
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        self.calibration_error = stored.get("calibration_error")
         if factors := stored.get("coil_factors"):
             self.coil_factors = CoilFactors(
                 heat=factors.get("heat"), cool=factors.get("cool")
@@ -743,12 +764,18 @@ class HeatFluxEngine:
         series = self.history.series(FIT_STEP_MINUTES, factors)
         fine = self.history.series(1, factors)
         current = self.params
+        points = self._points_in(fine)
         self.fitting = True
         self._notify()
         started = time.monotonic()
         try:
-            result, current_cost, state = await self.hass.async_add_executor_job(
-                _run_fit, series, fine, current
+            (
+                result,
+                current_cost,
+                state,
+                estimates,
+            ) = await self.hass.async_add_executor_job(
+                _run_fit, series, fine, current, self.share, points
             )
         finally:
             self.fitting = False
@@ -763,7 +790,16 @@ class HeatFluxEngine:
         else:
             self.last_fit_outcome = "updated"
             self.last_fit = result
-            self._apply(result.params, state)
+            for k, values in estimates.items():
+                self.calibration[k]["estimates"] = values
+            params = result.params
+            share = self._update_share()
+            if share is not None and abs(share - params.gain_share_air) > 1e-6:
+                params = replace(params, gain_share_air=share)
+                state = await self.hass.async_add_executor_job(warm_state, params, fine)
+                result = replace(result, params=params)
+                self.last_fit = result
+            self._apply(params, state)
             _LOGGER.info(
                 "Room model: air %.0f Wh/K, mass %.0f Wh/K, coupling %.0f W/K, "
                 "heat delay %.1f min; forecast error %.2f K at 1 h (%.0f s)",
@@ -822,6 +858,88 @@ class HeatFluxEngine:
         if replaced and rebuild:
             await self.async_maybe_fit(force=True)
 
+    # ----------------------------------------------------------- calibration
+
+    @property
+    def share(self) -> float:
+        """Share of the heat loss acting on the air (calibrated, else 1)."""
+        found = best_share(
+            [(p["temperature"], p["estimates"]) for p in self.calibration]
+        )
+        return found[0] if found else 1.0
+
+    def _update_share(self) -> float | None:
+        found = best_share(
+            [(p["temperature"], p["estimates"]) for p in self.calibration]
+        )
+        self.calibration_error = found[1] if found else None
+        return found[0] if found else None
+
+    def _points_in(self, fine: Series) -> dict[int, int]:
+        """Calibration points inside the history: {point number: sample}."""
+        if self.history.start is None:
+            return {}
+        result = {}
+        for k, point in enumerate(self.calibration):
+            index = int(point["t"] // 60) - self.history.start
+            if 0 <= index < len(fine):
+                result[k] = index
+        return result
+
+    async def async_calibrate(
+        self, temperature: float, when: datetime | None = None
+    ) -> None:
+        """Add a surface temperature measured with a thermometer.
+
+        The share of the heat loss on the air is set so that the estimated
+        room temperature matches all measurements as well as possible.
+        """
+        if self.params is None:
+            raise HomeAssistantError("The room model isn't ready yet")
+        fine = self.history.series(1, self.coil_factors)
+        t = (when or dt_util.utcnow()).timestamp()
+        if self.history.start is None or not len(fine):
+            raise HomeAssistantError("There is no history yet")
+        index = min(int(t // 60) - self.history.start, len(fine) - 1)
+        if index < 0:
+            raise HomeAssistantError(
+                "That time is older than the history the model keeps"
+            )
+        estimates = await self.hass.async_add_executor_job(
+            surface_estimates, self.params, fine, index
+        )
+        self.calibration.append(
+            {"t": t, "temperature": float(temperature), "estimates": estimates}
+        )
+        share = self._update_share()
+        if share is not None:
+            params = replace(self.params, gain_share_air=share)
+            state = await self.hass.async_add_executor_job(warm_state, params, fine)
+            self._apply(params, state)
+        _LOGGER.info(
+            "Calibrated with %.1f °C: share of the heat loss on the air %.2f, "
+            "error %.2f K over %d measurements",
+            temperature,
+            self.share,
+            self.calibration_error or 0.0,
+            len(self.calibration),
+        )
+        self._save(immediately=True)
+        self._notify()
+
+    async def async_clear_calibration(self) -> None:
+        """Forget the thermometer readings (share back to 1)."""
+        self.calibration = []
+        self.calibration_error = None
+        if self.params is not None:
+            params = replace(self.params, gain_share_air=1.0)
+            state = await self.hass.async_add_executor_job(
+                warm_state, params, self.history.series(1, self.coil_factors)
+            )
+            self._apply(params, state)
+        self._save(immediately=True)
+        self._notify()
+
     def _apply(self, params: RoomParams, state: list[float] | None) -> None:
         """Use new parameters, starting from the state replayed on the history.
 
@@ -851,6 +969,8 @@ class HeatFluxEngine:
                 "outcome": self.last_fit_outcome,
                 "forecast_errors": list(errors) if errors else None,
             },
+            "calibration": self.calibration,
+            "calibration_error": self.calibration_error,
             "history": self.history.as_dict(),
         }
 
@@ -886,19 +1006,35 @@ class HeatFluxEngine:
 
 
 def _run_fit(
-    series: Series, fine: Series, current: RoomParams | None
-) -> tuple[FitResult | None, float | None, list[float] | None]:
+    series: Series,
+    fine: Series,
+    current: RoomParams | None,
+    share: float,
+    points: dict[int, int],
+) -> tuple[
+    FitResult | None, float | None, list[float] | None, dict[int, list[float | None]]
+]:
     """Fit in the executor.
 
-    Also returns the cost of the current parameters (to compare) and the
-    filter state of the new ones after the history at 1 min resolution.
+    Also returns the cost of the current parameters (to compare), the filter
+    state of the new ones after the history at 1 min resolution, and fresh
+    surface estimates (per share) for the calibration points in the history.
     """
     current_cost = prediction_cost(current, series)[0] if current else None
     if current is None:
-        result = fit(series, max_evaluations=FIT_EVALUATIONS)
+        result = fit(series, max_evaluations=FIT_EVALUATIONS, share=share)
     else:
         result = fit(
-            series, start=current, max_evaluations=REFIT_EVALUATIONS, restarts=False
+            series,
+            start=current,
+            max_evaluations=REFIT_EVALUATIONS,
+            restarts=False,
+            share=share,
         )
-    state = warm_state(result.params, fine) if result else None
-    return result, current_cost, state
+    if result is None:
+        return None, current_cost, None, {}
+    state = warm_state(result.params, fine)
+    estimates = {
+        k: surface_estimates(result.params, fine, index) for k, index in points.items()
+    }
+    return result, current_cost, state, estimates

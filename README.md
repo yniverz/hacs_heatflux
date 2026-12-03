@@ -68,6 +68,34 @@ It doesn't need the temperature to settle: when the AC restarts while the air
 is still falling fast, or runs for hours, the estimate still follows the
 surfaces.
 
+### Calibrating with a thermometer
+
+One thing the air temperature can't tell is **how the room's heat loss splits
+between the air and the surfaces** (air leakage vs. cold walls and windows):
+every split forecasts the air equally well, but it shifts the estimated room
+temperature, most of all right after a heating run and while the AC is off.
+By default the whole loss counts on the air.
+
+Measure the surfaces with a thermometer (walls and furniture at about 1.5 m,
+away from the AC; an IR thermometer works) and tell the integration:
+
+```yaml
+action: heatflux.calibrate
+target:
+  entity_id: sensor.living_room_room_temperature_estimated
+data:
+  temperature: 20.3
+  time: "2026-12-03 21:15:00"   # optional, default now; within the history
+```
+
+It stores every reading and sets the split so the estimated room temperature
+matches all of them as well as possible; the forecasts don't change. The
+estimated room temperature's attributes show the split (`loss_share_air`),
+the number of readings and the remaining error. **Take readings in different
+situations** (at the end of a heating run, after the AC has been off for a
+while, during a long run): a single reading fits that moment exactly but can
+be off at others. `heatflux.clear_calibration` forgets them.
+
 ### Sensor faults and power outages
 
 - **Readings more than 3 K away from what the model expects are ignored.**
@@ -254,7 +282,7 @@ For a room named *Living room*:
 | Entity | Unit | Notes |
 |--------|------|-------|
 | `sensor.living_room_net_heat_gain` | W | Net heat flow into the room from its surroundings, without the AC. Positive: gaining heat. Negative: losing heat. Attributes: AC heat delivered right now, total heat capacity. |
-| `sensor.living_room_room_temperature_estimated` | °C | The room's real temperature (surfaces). Attributes: filtered air and wall temperature, rate (K/h), the air temperature in 1 h if the AC stays off. |
+| `sensor.living_room_room_temperature_estimated` | °C | The room's real temperature (surfaces). Attributes: filtered air and wall temperature, rate (K/h), the air temperature in 1 h if the AC stays off, calibration (split, readings, error). Target of `heatflux.calibrate`. |
 | `sensor.living_room_wall_temperature_estimated` | °C | Diagnostic: the deeper layers of walls, floor and ceiling (a rough estimate). |
 | `sensor.living_room_temperature_rate` | K/h | Slope of the measured temperature over the last 20 minutes. Positive: warming. |
 | `sensor.living_room_heat_capacity` | Wh/K | Air and surfaces together: what heats up within an hour or two. Attributes: all heat capacities and couplings, time constants, heat delay, forecast errors at 15/30/60 min. |

@@ -182,5 +182,25 @@
         "name": "Reset room model"
       }
     }
+  },
+  "services": {
+    "calibrate": {
+      "name": "Calibrate room temperature",
+      "description": "Tell the model a surface temperature you measured with a thermometer (walls and furniture at about 1.5 m, away from the AC). It adjusts how the room's heat loss splits between air and surfaces so the estimated room temperature matches all your measurements as well as possible. Target the 'Room temperature (estimated)' sensor.",
+      "fields": {
+        "temperature": {
+          "name": "Measured temperature",
+          "description": "Average surface temperature at about 1.5 m."
+        },
+        "time": {
+          "name": "Time",
+          "description": "When you measured (within the last days the model keeps). Default: now."
+        }
+      }
+    },
+    "clear_calibration": {
+      "name": "Clear calibration",
+      "description": "Forget all thermometer readings; the heat loss counts fully on the air again."
+    }
   }
 }

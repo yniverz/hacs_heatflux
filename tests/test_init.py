@@ -8,6 +8,7 @@ from typing import Any
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 import pytest
 from pytest_homeassistant_custom_component.common import (
@@ -264,6 +265,30 @@ async def test_model_learned_through_states(
     rate = hass.states.get("sensor.living_room_temperature_rate").state
     assert rate not in ("unknown", "unavailable")
 
+    # Calibration with a thermometer reading of the surfaces.
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            DOMAIN,
+            "calibrate",
+            {"entity_id": "sensor.living_room_heat_capacity", "temperature": 20.0},
+            blocking=True,
+        )
+    await hass.services.async_call(
+        DOMAIN,
+        "calibrate",
+        {
+            "entity_id": "sensor.living_room_room_temperature_estimated",
+            "temperature": room.mass,
+        },
+        blocking=True,
+    )
+    estimated = hass.states.get("sensor.living_room_room_temperature_estimated")
+    assert estimated.attributes["calibration_points"] == 1
+    assert estimated.attributes["calibration_error"] < 0.2
+    # The simulated room loses its heat through the air: the share stays high.
+    assert estimated.attributes["loss_share_air"] > 0.6
+    assert float(estimated.state) == pytest.approx(room.mass, abs=0.25)
+
     # Stored right away, and the model survives a reload.
     freezer.tick(timedelta(seconds=5))
     async_fire_time_changed(hass)
@@ -277,6 +302,22 @@ async def test_model_learned_through_states(
     assert float(
         hass.states.get("sensor.living_room_heat_capacity").state
     ) == pytest.approx(float(capacity.state), rel=1e-3)
+
+    assert (
+        hass.states.get("sensor.living_room_room_temperature_estimated").attributes[
+            "calibration_points"
+        ]
+        == 1
+    )
+    await hass.services.async_call(
+        DOMAIN,
+        "clear_calibration",
+        {"entity_id": "sensor.living_room_room_temperature_estimated"},
+        blocking=True,
+    )
+    estimated = hass.states.get("sensor.living_room_room_temperature_estimated")
+    assert estimated.attributes["calibration_points"] == 0
+    assert estimated.attributes["loss_share_air"] == 1.0
 
     # Reset, then a forced fit without data keeps learning.
     await hass.services.async_call(

@@ -29,6 +29,8 @@ class SimRoom:
     high: float = 22.5
     seed: int = 1
     setback: float = 0.0
+    # Share of the heat loss acting on the air; the rest acts on the surfaces.
+    gain_share_air: float = 1.0
     air: float = 20.5
     mass: float = 20.5
     wall: float = 20.5
@@ -67,10 +69,15 @@ class SimRoom:
                 self.on = False
             to_air = self.coupling * (self.mass - self.air)
             to_wall = self.wall_coupling * (self.mass - self.wall)
-            air = self.air + h * (self.delivered + to_air + self.gain(self.t)) / (
+            loss = self.gain(self.t)
+            share = self.gain_share_air
+            air = self.air + h * (self.delivered + to_air + share * loss) / (
                 self.air_capacity
             )
-            mass = self.mass + h * (-to_air - to_wall) / self.mass_capacity
+            mass = (
+                self.mass
+                + h * (-to_air - to_wall + (1 - share) * loss) / self.mass_capacity
+            )
             wall = self.wall + h * to_wall / self.wall_capacity
             self.delivered += (
                 h * (self.power - self.delivered) / (self.heat_delay_min / 60)

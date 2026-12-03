@@ -72,6 +72,11 @@ class RoomParams:
     wall_coupling: float = 650.0  # W/K, surfaces ↔ walls
     heat_delay: float = 6.0  # min, time constant of the delivered AC heat
     gain_noise: float = 30.0  # W/√h, how fast Q may change
+    # Share of Q that acts on the air; the rest acts on the surfaces. It
+    # doesn't change the air temperature forecasts (the data can't tell), only
+    # the surface temperature: it is calibrated with thermometer readings of
+    # the surfaces (see `surface_estimates`), not fitted.
+    gain_share_air: float = 1.0
     # Only the ratio to gain_noise and TEMPERATURE_NOISE matters for the
     # filter, so this one stays fixed and gain_noise is fitted.
     sensor_noise: float = 0.3  # K
@@ -112,7 +117,13 @@ class RoomParams:
     @classmethod
     def from_dict(cls, data: dict) -> RoomParams:
         """From storage; raises for parameters of an older model."""
-        return cls(**{f.name: float(data[f.name]) for f in fields(cls)})
+        defaults = {"gain_share_air": 1.0}  # added in 0.9
+        return cls(
+            **{
+                f.name: float(data[f.name] if f.name in data else defaults[f.name])
+                for f in fields(cls)
+            }
+        )
 
 
 # Fitted as logarithms.
@@ -196,11 +207,12 @@ def discretize(p: RoomParams, dt: float) -> Discrete:
     """Exact discretization of the model for a time step of dt hours."""
     ca, cs, cw = p.air_capacity, p.mass_capacity, p.wall_capacity
     h, hw = p.coupling, p.wall_coupling
+    sa = p.gain_share_air
     tau = p.heat_delay / 60
     # Augmented [[A, B], [0, 0]] gives F and G in one exponential.
     a = [
-        [-h / ca, h / ca, 0.0, 1 / ca, 1 / ca, 0.0],
-        [h / cs, -(h + hw) / cs, hw / cs, 0.0, 0.0, 0.0],
+        [-h / ca, h / ca, 0.0, sa / ca, 1 / ca, 0.0],
+        [h / cs, -(h + hw) / cs, hw / cs, (1 - sa) / cs, 0.0, 0.0],
         [0.0, hw / cw, -hw / cw, 0.0, 0.0, 0.0],
         [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         [0.0, 0.0, 0.0, 0.0, -1 / tau, 1 / tau],
@@ -411,6 +423,7 @@ class RoomFilter:
         return (
             p.coupling * (x[AIR] - x[SURFACE])
             + p.wall_coupling * (x[WALL] - x[SURFACE])
+            + (1 - p.gain_share_air) * x[GAIN]
         ) / p.mass_capacity
 
 
@@ -430,6 +443,57 @@ def initial_state(series: Series) -> Vector | None:
     )
     slow = head[len(head) // 2]
     return [first, slow, slow, 0.0, series.power[0]]
+
+
+SHARES = tuple(i / 20 for i in range(21))  # candidate shares of Q on the air
+
+
+def surface_estimates(
+    params: RoomParams, series: Series, index: int, shares: Sequence[float] = SHARES
+) -> list[float | None]:
+    """Surface temperature at sample `index` of the series, per share of Q.
+
+    For calibrating the share with a thermometer reading: the air forecasts
+    are the same for every share, the surface temperature isn't.
+    """
+    result: list[float | None] = []
+    for share in shares:
+        f = RoomFilter(replace(params, gain_share_air=share))
+        f.x = initial_state(series)
+        for i in range(index + 1):
+            f.step(series.dt, series.power[i], series.temperature[i])
+        result.append(f.mass_temperature)
+    return result
+
+
+def best_share(
+    points: Sequence[tuple[float, Sequence[float | None]]],
+    shares: Sequence[float] = SHARES,
+) -> tuple[float, float] | None:
+    """Share of Q on the air that fits measured surface temperatures best.
+
+    `points` are (measured temperature, estimates per share). Between two
+    grid shares every estimate is taken as linear in the share, so the sum of
+    squared errors is a parabola per segment: its minimum is exact. Returns
+    the share and the rms error there.
+    """
+    usable = [(t, est) for t, est in points if all(e is not None for e in est)]
+    if not usable:
+        return None
+    best: tuple[float, float] | None = None  # (sse, share)
+    for k in range(len(shares) - 1):
+        s0, s1 = shares[k], shares[k + 1]
+        # error_i(u) = a_i + b_i u for u in [0, 1] along the segment
+        a = [est[k] - t for t, est in usable]
+        b = [est[k + 1] - est[k] for _, est in usable]
+        bb = sum(x * x for x in b)
+        u = -sum(x * y for x, y in zip(a, b, strict=True)) / bb if bb > 0 else 0.0
+        u = min(max(u, 0.0), 1.0)
+        sse = sum((x + y * u) ** 2 for x, y in zip(a, b, strict=True))
+        if best is None or sse < best[0] - 1e-12:
+            best = (sse, s0 + (s1 - s0) * u)
+    assert best is not None
+    return best[1], math.sqrt(best[0] / len(usable))
 
 
 def warm_state(params: RoomParams, series: Series) -> Vector | None:
@@ -676,6 +740,7 @@ def fit(
     start: RoomParams | None = None,
     max_evaluations: int = 900,
     restarts: bool = True,
+    share: float | None = None,
 ) -> FitResult | None:
     """Fit the parameters for the best 15-60 min forecasts (Nelder-Mead).
 
@@ -686,8 +751,14 @@ def fit(
     if len(series) < (BURN_IN_HOURS + 6) / series.dt:
         return None
 
+    if share is None:
+        share = start.gain_share_air if start else 1.0
+
+    def params_of(v: Vector) -> RoomParams:
+        return replace(_from_vector(v), gain_share_air=share)
+
     def cost(v: Vector) -> float:
-        value, _ = prediction_cost(_from_vector(v), series)
+        value, _ = prediction_cost(params_of(v), series)
         return value if math.isfinite(value) else 1e9
 
     starts = ([start] if start else []) + (
@@ -704,7 +775,7 @@ def fit(
     assert best is not None
     v, value, used = nelder_mead(cost, best[0], step=0.1, max_evaluations=budget)
     evaluations += used
-    params = _from_vector(v)
+    params = params_of(v)
     value, rms = prediction_cost(params, series)
     return FitResult(
         params=params,
