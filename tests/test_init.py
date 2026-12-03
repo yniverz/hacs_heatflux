@@ -10,6 +10,7 @@ from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -284,6 +285,14 @@ async def test_model_learned_through_states(
     )
     estimated = hass.states.get("sensor.living_room_room_temperature_estimated")
     assert estimated.attributes["calibration_points"] == 1
+    # A past time without a zone is local time and lands inside the history.
+    engine = entry.runtime_data
+    past = dt_util.as_local(dt_util.utcnow() - timedelta(hours=1)).replace(tzinfo=None)
+    await engine.async_calibrate(room.mass, past)
+    assert engine.calibration[-1]["t"] == pytest.approx(
+        (dt_util.utcnow() - timedelta(hours=1)).timestamp(), abs=1
+    )
+    engine.calibration.pop()
     assert estimated.attributes["calibration_error"] < 0.2
     # The simulated room loses its heat through the air: the share stays high.
     assert estimated.attributes["loss_share_air"] > 0.6

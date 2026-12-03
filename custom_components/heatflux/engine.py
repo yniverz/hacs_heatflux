@@ -897,6 +897,9 @@ class HeatFluxEngine:
         if self.params is None:
             raise HomeAssistantError("The room model isn't ready yet")
         fine = self.history.series(1, self.coil_factors)
+        if when is not None and when.tzinfo is None:
+            # A time without a zone is meant in Home Assistant's time zone.
+            when = when.replace(tzinfo=dt_util.get_default_time_zone())
         t = (when or dt_util.utcnow()).timestamp()
         if self.history.start is None or not len(fine):
             raise HomeAssistantError("There is no history yet")
